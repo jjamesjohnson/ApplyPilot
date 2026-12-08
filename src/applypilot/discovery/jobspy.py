@@ -20,36 +20,136 @@ from applypilot.database import get_connection, init_db, store_jobs
 log = logging.getLogger(__name__)
 
 
-# -- LOCAL PATCH #36: ZipRecruiter cookie redirect -------------------------
-# ZipRecruiter (Cloudflare) answers the first search with a 307 back to the
-# same URL plus a `zrbc=` token, setting ziprecruiter_browser/__cf_bm cookies.
-# jobspy 1.5.0 builds its curl_cffi session with allow_redirects=False and
-# check_status() fails anything that is not 200, so every search logged
-# "response status code 307"; repeated cookie-less retries then drew
-# "403 (blocked: use a proxy)". Following the redirect inside the same session
-# keeps the cookies and the search returns 200. Scoped to the ZipRecruiter
-# module only -- other scrapers keep jobspy's no-redirect behaviour.
+# -- LOCAL PATCH #36: ZipRecruiter cookie redirect + pacing ----------------
+# (a) ZipRecruiter (Cloudflare) answers the first search with a 307 back to
+#     the same URL plus a `zrbc=` token and sets cookies. jobspy 1.5.0 uses
+#     allow_redirects=False and fails anything that is not 200 -> every search
+#     logged "response status code 307". Follow the redirect in-session.
+# (b) jobspy fetches a detail page for EVERY result with no delay, across all
+#     query x location searches back to back -> hundreds of requests in a
+#     burst -> "429 (Retry-After: 180)". jobspy swallows the 429 (logs it and
+#     returns no rows), so _scrape_with_retry never sees it.
+#     Fix: space ZipRecruiter requests (min_interval + jitter), honour one
+#     Retry-After per request, then stop using ZipRecruiter for the rest of the
+#     run (circuit breaker) instead of retrying into a longer block -- a
+#     403 Cloudflare challenge trips the breaker immediately; and skip
+#     detail fetches for jobs already in the DB or already seen this run.
+# Tunable in searches.yaml:
+#   ziprecruiter: {min_interval: 4, jitter: 3, max_retry_after: 300, fetch_known_details: false}
+# Scoped to the jobspy.ziprecruiter module only.
 
-def _patch_ziprecruiter_redirects() -> None:
+import random
+import threading
+
+_ZR_LOCK = threading.Lock()
+_ZR_STATE = {"last": 0.0, "paused": False, "known": None, "cfg": None}
+
+
+def _zr_cfg() -> dict:
+    if _ZR_STATE["cfg"] is None:
+        try:
+            raw = (config.load_search_config() or {}).get("ziprecruiter") or {}
+        except Exception:
+            raw = {}
+        _ZR_STATE["cfg"] = {
+            "min_interval": float(raw.get("min_interval", 4)),
+            "jitter": float(raw.get("jitter", 3)),
+            "max_retry_after": float(raw.get("max_retry_after", 300)),
+            "fetch_known_details": bool(raw.get("fetch_known_details", False)),
+        }
+    return _ZR_STATE["cfg"]
+
+
+def _zr_known_urls() -> set:
+    if _ZR_STATE["known"] is None:
+        try:
+            rows = get_connection().execute(
+                "SELECT url FROM jobs WHERE url LIKE '%ziprecruiter.com%'").fetchall()
+            _ZR_STATE["known"] = {r[0] for r in rows}
+        except Exception:
+            _ZR_STATE["known"] = set()
+    return _ZR_STATE["known"]
+
+
+def _zr_wait_turn() -> None:
+    cfg = _zr_cfg()
+    with _ZR_LOCK:
+        gap = cfg["min_interval"] + random.uniform(0, cfg["jitter"])
+        wait = _ZR_STATE["last"] + gap - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _ZR_STATE["last"] = time.monotonic()
+
+
+def _zr_paced(request):
+    def paced(method, url, *args, **kwargs):
+        if _ZR_STATE["paused"]:
+            raise RuntimeError("ZipRecruiter skipped for the rest of this run (rate limited)")
+        _zr_wait_turn()
+        resp = request(method, url, *args, **kwargs)
+        if resp.status_code == 403:
+            # Cloudflare JS challenge: no Retry-After and no script can pass it;
+            # more requests only raise the IP's bot score. Stop for this run.
+            _ZR_STATE["paused"] = True
+            log.warning("ZipRecruiter returned 403 (Cloudflare %s); skipping it for the "
+                        "rest of this run", resp.headers.get("cf-mitigated") or "block")
+            return resp
+        if resp.status_code != 429:
+            return resp
+        cfg = _zr_cfg()
+        try:
+            retry_after = float(resp.headers.get("retry-after") or 60)
+        except ValueError:
+            retry_after = 60.0
+        if retry_after > cfg["max_retry_after"]:
+            _ZR_STATE["paused"] = True
+            log.warning("ZipRecruiter rate limited (Retry-After %.0fs > %.0fs cap); "
+                        "skipping it for the rest of this run", retry_after, cfg["max_retry_after"])
+            return resp
+        log.warning("ZipRecruiter rate limited; waiting %.0fs (Retry-After)", retry_after)
+        time.sleep(retry_after + random.uniform(1, 5))
+        _zr_wait_turn()
+        resp = request(method, url, *args, **kwargs)
+        if resp.status_code == 429:
+            _ZR_STATE["paused"] = True
+            log.warning("ZipRecruiter still rate limited after waiting; "
+                        "skipping it for the rest of this run")
+        return resp
+    return paced
+
+
+def _patch_ziprecruiter() -> None:
     try:
         import jobspy.ziprecruiter as zr
     except ImportError:  # jobspy layout changed; nothing to patch
         return
     orig = getattr(zr, "create_session", None)
-    if orig is None or getattr(orig, "_applypilot_follow", False):
+    if orig is None or getattr(orig, "_applypilot_patched", False):
         return
 
     def create_session(session, *args, **kwargs):
         session = orig(session, *args, **kwargs)
         if hasattr(session, "allow_redirects"):
             session.allow_redirects = True
+        session.request = _zr_paced(session.request)
         return session
 
-    create_session._applypilot_follow = True
+    create_session._applypilot_patched = True
     zr.create_session = create_session
 
+    scraper = getattr(zr, "ZipRecruiter", None)
+    orig_details = getattr(scraper, "_fetch_details", None)
+    if orig_details is not None:
+        def _fetch_details(self, job_id, job_url):
+            known = _zr_known_urls()
+            if job_url in known and not _zr_cfg()["fetch_known_details"]:
+                return {}  # already stored / seen this run -- no request
+            known.add(job_url)
+            return orig_details(self, job_id, job_url)
+        scraper._fetch_details = _fetch_details
 
-_patch_ziprecruiter_redirects()
+
+_patch_ziprecruiter()
 
 
 # -- Proxy parsing -----------------------------------------------------------
