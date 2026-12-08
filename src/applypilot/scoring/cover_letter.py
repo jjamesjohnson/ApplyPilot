@@ -233,8 +233,12 @@ def run_cover_letters(min_score: int = 7, limit: int = 20,
     results: list[dict] = []
     error_count = 0
 
+    from applypilot.review import still_wanted  # local patch #35: decisions can change mid-run
     for job in jobs:
         completed += 1
+        if not still_wanted(conn, job["url"]):
+            log.info("Skipping %s: rejected or no longer approved since this run started", job["url"][:80])
+            continue
         try:
             letter = generate_cover_letter(resume_text, job, profile,
                                           validation_mode=validation_mode)

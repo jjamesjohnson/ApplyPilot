@@ -136,6 +136,8 @@ def init_db(db_path: Path | str | None = None) -> sqlite3.Connection:
 
     # Run migrations for any columns added after initial schema
     ensure_columns(conn)
+    from applypilot.review import ensure_columns as _review_cols  # local patch #35: job_events table
+    _review_cols(conn)
 
     return conn
 
@@ -186,6 +188,11 @@ _ALL_COLUMNS: dict[str, str] = {
     # Local patch (BUGS.md #33): manual approval gate (applypilot/review.py)
     "review_status": "TEXT",
     "reviewed_at": "TEXT",
+    # Local patch (BUGS.md #35): per-phase reject + send gate (applypilot/review.py)
+    "rejected_stage": "TEXT",
+    "reject_reason": "TEXT",
+    "send_status": "TEXT",
+    "send_reviewed_at": "TEXT",
 }
 
 
@@ -256,7 +263,7 @@ def get_stats(conn: sqlite3.Connection | None = None) -> dict:
 
     # Enrichment stage
     stats["pending_detail"] = conn.execute(
-        "SELECT COUNT(*) FROM jobs WHERE detail_scraped_at IS NULL"
+        "SELECT COUNT(*) FROM jobs WHERE detail_scraped_at IS NULL AND COALESCE(review_status, '') != 'rejected'"
     ).fetchone()[0]
 
     stats["with_description"] = conn.execute(
@@ -274,7 +281,7 @@ def get_stats(conn: sqlite3.Connection | None = None) -> dict:
 
     stats["unscored"] = conn.execute(
         "SELECT COUNT(*) FROM jobs "
-        "WHERE full_description IS NOT NULL AND fit_score IS NULL"
+        "WHERE full_description IS NOT NULL AND fit_score IS NULL AND COALESCE(review_status, '') != 'rejected'"
     ).fetchone()[0]
 
     # Score distribution
@@ -293,7 +300,7 @@ def get_stats(conn: sqlite3.Connection | None = None) -> dict:
     stats["untailored_eligible"] = conn.execute(
         "SELECT COUNT(*) FROM jobs "
         "WHERE fit_score >= 7 AND full_description IS NOT NULL "
-        "AND tailored_resume_path IS NULL"
+        "AND tailored_resume_path IS NULL AND COALESCE(review_status, '') != 'rejected'"
     ).fetchone()[0]
 
     stats["tailor_exhausted"] = conn.execute(
@@ -326,7 +333,10 @@ def get_stats(conn: sqlite3.Connection | None = None) -> dict:
         "SELECT COUNT(*) FROM jobs "
         "WHERE tailored_resume_path IS NOT NULL "
         "AND applied_at IS NULL "
-        "AND application_url IS NOT NULL"
+        "AND application_url IS NOT NULL AND COALESCE(review_status, '') != 'rejected'"
+    ).fetchone()[0]
+    stats["rejected"] = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE review_status = 'rejected'"
     ).fetchone()[0]
 
     return stats
@@ -411,6 +421,10 @@ def get_jobs_by_stage(conn: sqlite3.Connection | None = None,
     if stage in ("pending_tailor", "pending_apply"):
         from applypilot.review import gate_sql
         where += gate_sql(conn)
+    # Local patch (BUGS.md #35): rejected jobs never enter enrich/score either
+    elif stage in ("pending_detail", "pending_score"):
+        from applypilot.review import excluded_sql
+        where += excluded_sql()
 
     if "?" in where and min_score is not None:
         params.append(min_score)

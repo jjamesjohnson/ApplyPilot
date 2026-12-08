@@ -1,15 +1,25 @@
-"""Manual approval gate (local patch -- not part of upstream applypilot 0.3.0, BUGS.md #33).
+"""Manual approval gates (local patch -- not part of upstream applypilot 0.3.0, BUGS.md #33, #35).
 
-Adds ``jobs.review_status`` (NULL = not reviewed, 'approved', 'rejected') and ``reviewed_at``.
-When searches.yaml has ``require_approval: true``:
-  * tailor  (get_jobs_by_stage 'pending_tailor')  -> only approved jobs
-  * cover   (cover_letter.run_cover_letters)       -> only approved jobs
-  * apply   (launcher.acquire_job queue)           -> only approved jobs
-  * apply --url <job>                              -> refused if the job was rejected
-``applypilot review`` walks un-reviewed jobs one at a time (single keypress decisions).
+Columns on ``jobs``:
+  review_status   NULL | 'approved' | 'rejected'   review gate (score -> tailor) and the global reject flag
+  reviewed_at     when review_status last changed
+  rejected_stage  phase the job was rejected at (discover, enrich, score, review, tailor, cover, send, apply)
+  reject_reason   free text / quick-pick reason
+  send_status     NULL | 'approved'                 send gate (pdf -> apply)
+  send_reviewed_at
+
+Table ``job_events`` keeps every decision with the previous values, so any decision can be undone.
+
+Rules:
+  * A rejected job is skipped by EVERY phase (enrich, score, tailor, cover, apply), gate on or off.
+  * searches.yaml ``require_approval: true``      -> tailor/cover/apply only take review-approved jobs.
+  * searches.yaml ``require_send_approval: true`` -> apply only takes send-approved jobs (incl. --url).
+``applypilot review`` walks un-reviewed jobs one at a time (single keypress decisions);
+``applypilot-web`` (applypilot_web package) is the browser front end for the same decisions.
 """
 from __future__ import annotations
 
+import json
 import re
 import textwrap
 import webbrowser
@@ -17,35 +27,140 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 APPROVED, REJECTED = "approved", "rejected"
+STAGES = ("discover", "enrich", "score", "review", "tailor", "cover", "send", "apply")
+_DECISION_COLS = ("review_status", "reviewed_at", "rejected_stage", "reject_reason",
+                  "send_status", "send_reviewed_at")
 
 
 def ensure_columns(conn) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
-    for col in ("review_status", "reviewed_at"):
+    added = False
+    for col in _DECISION_COLS:
         if col not in cols:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
-    conn.commit()
+            added = True
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS job_events ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, stage TEXT, action TEXT NOT NULL,"
+        " reason TEXT, prev_json TEXT, source TEXT, at TEXT NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS job_events_url ON job_events(url, id)")
+    if added:
+        conn.commit()
 
 
-def required(search_cfg: dict | None = None) -> bool:
+def _cfg(search_cfg: dict | None) -> dict:
     if search_cfg is None:
         from applypilot import config
         search_cfg = config.load_search_config() or {}
-    return bool(search_cfg.get("require_approval", False))
+    return search_cfg
+
+
+def required(search_cfg: dict | None = None) -> bool:
+    return bool(_cfg(search_cfg).get("require_approval", False))
+
+
+def send_required(search_cfg: dict | None = None) -> bool:
+    return bool(_cfg(search_cfg).get("require_send_approval", False))
+
+
+def excluded_sql() -> str:
+    """SQL fragment that drops rejected jobs. Always applies, independent of the gates."""
+    return " AND COALESCE(review_status, '') != 'rejected'"
 
 
 def gate_sql(conn=None) -> str:
-    """SQL fragment ('' when the gate is off) to AND onto a jobs WHERE clause."""
+    """SQL fragment for tailor/cover/apply: approved-only when the review gate is on, else not-rejected."""
     if conn is not None:
         ensure_columns(conn)
-    return " AND review_status = 'approved'" if required() else ""
+    return " AND review_status = 'approved'" if required() else excluded_sql()
+
+
+def send_gate_sql() -> str:
+    """SQL fragment for apply: send-approved only when the send gate is on ('' otherwise)."""
+    return " AND send_status = 'approved'" if send_required() else ""
+
+
+def still_wanted(conn, url: str, send: bool = False) -> bool:
+    """Re-check one job right before spending LLM tokens / browser time on it (decisions can change mid-run)."""
+    row = conn.execute("SELECT review_status, send_status FROM jobs WHERE url = ?", (url,)).fetchone()
+    if row is None or row[0] == REJECTED:
+        return False
+    if required() and row[0] != APPROVED:
+        return False
+    if send and send_required() and row[1] != APPROVED:
+        return False
+    return True
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def decide(conn, url: str, action: str, stage: str | None = None, reason: str | None = None,
+           source: str = "cli", commit: bool = True) -> dict:
+    """Record one decision and log it to job_events (with the previous values, for undo).
+
+    action: approve | reject | clear | send_approve | send_clear
+      approve       review gate approve (also clears a previous rejection)
+      reject        drop the job from every later phase; stage = where it was rejected
+      clear         back to undecided (review + reject fields; send approval untouched)
+      send_approve  send gate approve (job must not be rejected)
+      send_clear    remove send approval
+    """
+    ensure_columns(conn)
+    row = conn.execute(f"SELECT {', '.join(_DECISION_COLS)} FROM jobs WHERE url = ?", (url,)).fetchone()
+    if row is None:
+        raise KeyError(url)
+    prev = dict(zip(_DECISION_COLS, row))
+    now = _now()
+    if action == "approve":
+        sets = {"review_status": APPROVED, "reviewed_at": now, "rejected_stage": None, "reject_reason": None}
+    elif action == "reject":
+        sets = {"review_status": REJECTED, "reviewed_at": now, "rejected_stage": stage, "reject_reason": reason,
+                "send_status": None, "send_reviewed_at": None}
+    elif action == "clear":
+        sets = {"review_status": None, "reviewed_at": None, "rejected_stage": None, "reject_reason": None}
+    elif action == "send_approve":
+        if prev["review_status"] == REJECTED:
+            raise ValueError("job is rejected; clear or approve it first")
+        sets = {"send_status": APPROVED, "send_reviewed_at": now}
+    elif action == "send_clear":
+        sets = {"send_status": None, "send_reviewed_at": None}
+    else:
+        raise ValueError(f"unknown action {action!r}")
+    conn.execute(f"UPDATE jobs SET {', '.join(f'{k} = ?' for k in sets)} WHERE url = ?",
+                 (*sets.values(), url))
+    conn.execute("INSERT INTO job_events (url, stage, action, reason, prev_json, source, at) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (url, stage, action, reason, json.dumps(prev), source, now))
+    if commit:
+        conn.commit()
+    return {**prev, **sets}
+
+
+def undo(conn, url: str, source: str = "cli") -> dict | None:
+    """Restore the values from before the latest non-undo decision on this job. Returns them, or None."""
+    ensure_columns(conn)
+    ev = conn.execute("SELECT id, prev_json FROM job_events WHERE url = ? AND action != 'undo' "
+                      "AND id NOT IN (SELECT CAST(reason AS INTEGER) FROM job_events "
+                      "WHERE url = ? AND action = 'undo') ORDER BY id DESC LIMIT 1",
+                      (url, url)).fetchone()
+    if ev is None:
+        return None
+    prev = json.loads(ev[1])
+    conn.execute(f"UPDATE jobs SET {', '.join(f'{k} = ?' for k in _DECISION_COLS)} WHERE url = ?",
+                 (*(prev.get(k) for k in _DECISION_COLS), url))
+    # reason holds the id of the undone event so repeated undo walks further back
+    conn.execute("INSERT INTO job_events (url, stage, action, reason, prev_json, source, at) "
+                 "VALUES (?, NULL, 'undo', ?, NULL, ?, ?)", (url, str(ev[0]), source, _now()))
+    conn.commit()
+    return prev
 
 
 def set_status(conn, url: str, status: str | None) -> None:
-    ensure_columns(conn)
-    now = datetime.now(timezone.utc).isoformat() if status else None
-    conn.execute("UPDATE jobs SET review_status = ?, reviewed_at = ? WHERE url = ?", (status, now, url))
-    conn.commit()
+    """Back-compat wrapper used by the CLI review walk-through."""
+    action = {APPROVED: "approve", REJECTED: "reject", None: "clear"}[status]
+    decide(conn, url, action, stage="review" if status == REJECTED else None)
 
 
 def queue(conn, min_score: int = 7, redo: bool = False, limit: int = 0) -> list[dict]:

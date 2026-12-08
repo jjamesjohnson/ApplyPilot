@@ -175,7 +175,7 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
         log.info("exclude_titles: demoted %d stored job(s) to fit_score=0", n_excl)
 
     if rescore:
-        query = "SELECT * FROM jobs WHERE full_description IS NOT NULL"
+        query = "SELECT * FROM jobs WHERE full_description IS NOT NULL AND COALESCE(review_status, '') != 'rejected'"  # local patch #35
         if limit > 0:
             query += f" LIMIT {limit}"
         jobs = conn.execute(query).fetchall()

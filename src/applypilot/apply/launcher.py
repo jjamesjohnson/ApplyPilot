@@ -102,9 +102,9 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
     conn = get_connection()
     from applypilot.salary import ensure_columns as _ensure_salary_cols  # local patch
     _ensure_salary_cols(conn)
-    from applypilot.review import gate_sql, ensure_columns as _ensure_review_cols  # local patch #33
+    from applypilot.review import gate_sql, send_gate_sql, ensure_columns as _ensure_review_cols  # local patch #33/#35
     _ensure_review_cols(conn)
-    review_clause = gate_sql()
+    review_clause = gate_sql() + send_gate_sql()
     try:
         conn.execute("BEGIN IMMEDIATE")
 
@@ -119,8 +119,9 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                   AND tailored_resume_path IS NOT NULL
                   AND (apply_status IS NULL OR apply_status != 'in_progress')
                   AND COALESCE(review_status, '') != 'rejected'
+                  {send}
                 LIMIT 1
-            """
+            """.replace("{send}", send_gate_sql())
             row = conn.execute(sel.format(match="(url = ? OR application_url = ?)"),
                                (target_url, target_url)).fetchone()
             if not row:
