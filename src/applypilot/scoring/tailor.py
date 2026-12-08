@@ -471,6 +471,14 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
     resume_text = RESUME_PATH.read_text(encoding="utf-8")
     conn = get_connection()
 
+    # Local patch: re-apply exclude_titles + min_salary before spending tailoring
+    # tokens (covers `run tailor` without a preceding `run score`).
+    from applypilot.title_filter import rescreen_db
+    from applypilot.salary import backfill, rescreen_wage
+    rescreen_db(conn)
+    backfill(conn)
+    rescreen_wage(conn)
+
     jobs = get_jobs_by_stage(conn=conn, stage="pending_tailor", min_score=min_score, limit=limit)
 
     if not jobs:

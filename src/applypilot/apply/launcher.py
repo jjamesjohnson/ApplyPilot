@@ -100,24 +100,40 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
         Job dict or None if the queue is empty.
     """
     conn = get_connection()
+    from applypilot.salary import ensure_columns as _ensure_salary_cols  # local patch
+    _ensure_salary_cols(conn)
+    from applypilot.review import gate_sql, ensure_columns as _ensure_review_cols  # local patch #33
+    _ensure_review_cols(conn)
+    review_clause = gate_sql()
     try:
         conn.execute("BEGIN IMMEDIATE")
 
         if target_url:
-            like = f"%{target_url.split('?')[0].rstrip('/')}%"
-            row = conn.execute("""
+            # Local patch (BUGS.md #34): exact match first; the stock code stripped the query
+            # string, so any indeed.com/viewjob?jk=... URL matched the FIRST Indeed job.
+            sel = """
                 SELECT url, title, site, application_url, tailored_resume_path,
                        fit_score, location, full_description, cover_letter_path
                 FROM jobs
-                WHERE (url = ? OR application_url = ? OR application_url LIKE ? OR url LIKE ?)
+                WHERE {match}
                   AND tailored_resume_path IS NOT NULL
-                  AND apply_status != 'in_progress'
+                  AND (apply_status IS NULL OR apply_status != 'in_progress')
+                  AND COALESCE(review_status, '') != 'rejected'
                 LIMIT 1
-            """, (target_url, target_url, like, like)).fetchone()
+            """
+            row = conn.execute(sel.format(match="(url = ? OR application_url = ?)"),
+                               (target_url, target_url)).fetchone()
+            if not row:
+                like = f"%{target_url.rstrip('/')}%"  # keep the query string (it identifies the job)
+                row = conn.execute(sel.format(match="(url LIKE ? OR application_url LIKE ?)"),
+                                   (like, like)).fetchone()
         else:
             blocked_sites, blocked_patterns = _load_blocked()
+            # Local patch: wage floor (searches.yaml min_salary); unknown pay passes
+            from applypilot.salary import load_floor
+            wage_floor = load_floor()
             # Build parameterized filters to avoid SQL injection
-            params: list = [min_score]
+            params: list = [min_score, wage_floor]
             site_clause = ""
             if blocked_sites:
                 placeholders = ",".join("?" * len(blocked_sites))
@@ -135,6 +151,8 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                   AND (apply_status IS NULL OR apply_status = 'failed')
                   AND (apply_attempts IS NULL OR apply_attempts < ?)
                   AND fit_score >= ?
+                  AND (salary_max IS NULL OR salary_max >= ?)
+                  {review_clause}
                   {site_clause}
                   {url_clauses}
                 ORDER BY fit_score DESC, url

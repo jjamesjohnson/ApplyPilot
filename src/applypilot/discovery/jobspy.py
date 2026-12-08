@@ -138,6 +138,10 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tup
         max_amt = row.get("max_amount")
         interval = str(row.get("interval", "")) if str(row.get("interval", "")) != "nan" else ""
         currency = str(row.get("currency", "")) if str(row.get("currency", "")) != "nan" else ""
+        # Local patch: Glassdoor's own estimates are not posted pay -- don't store
+        # them as salary (would trip the wage floor at scoring time)
+        if str(row.get("salary_source", "")) == "estimated":
+            min_amt = max_amt = None
         if min_amt and str(min_amt) != "nan":
             if max_amt and str(max_amt) != "nan":
                 salary = f"{currency}{int(float(min_amt)):,}-{currency}{int(float(max_amt)):,}"
@@ -227,6 +231,8 @@ def _run_one_search(
             kwargs["proxies"] = [proxy_config["jobspy"]]
         if "linkedin" in other_sites:
             kwargs["linkedin_fetch_description"] = True
+        if "zip_recruiter" in other_sites:  # local patch, BUGS.md #27
+            kwargs["fetch_description"] = True
         try:
             df = _scrape_with_retry(kwargs, max_retries=max_retries)
             all_dfs.append(df)
@@ -270,18 +276,46 @@ def _run_one_search(
 
     # Filter by location before storing
     before = len(df)
+    # Local patch: honour JobSpy's is_remote flag (location is often the employer's
+    # city, e.g. "Columbus, OH" for a remote job) -- same "(Remote)" suffix the
+    # store step adds, applied before filtering instead of after.
+    def _loc_for_filter(row):
+        loc = str(row.get("location", "")) if str(row.get("location", "")) != "nan" else None
+        if row.get("is_remote") is True:
+            loc = f"{loc} (Remote)" if loc else "Remote"
+        return loc
     df = df[df.apply(lambda row: _location_ok(
-        str(row.get("location", "")) if str(row.get("location", "")) != "nan" else None,
-        accept_locs, reject_locs,
+        _loc_for_filter(row), accept_locs, reject_locs,
     ), axis=1)]
-    filtered = before - len(df)
+    # Local patch: drop titles matching exclude_titles
+    from applypilot.title_filter import load_patterns, excluded_by
+    _tp = load_patterns()
+    if _tp and len(df):
+        df = df[df.apply(lambda row: not excluded_by(
+            str(row.get("title", "")) if str(row.get("title", "")) != "nan" else None, _tp,
+        ), axis=1)]
+    # Local patch: drop jobs whose posted pay tops out below min_salary
+    from applypilot.salary import load_floor, jobspy_annual_max, discovery_below_floor
+    _floor = load_floor()
+    wage_dropped = 0
+    if _floor and len(df):
+        def _low(row):
+            d = row.get("description")
+            d = str(d) if d is not None and str(d) != "nan" else None
+            return discovery_below_floor(jobspy_annual_max(row), d, floor=_floor) is not None
+        _mask = df.apply(_low, axis=1)
+        wage_dropped = int(_mask.sum())
+        df = df[~_mask]
+    filtered = before - len(df) - wage_dropped
 
     conn = get_connection()
     new, existing = store_jobspy_results(conn, df, s["query"])
 
     msg = f"[{label}] {before} results -> {new} new, {existing} dupes"
     if filtered:
-        msg += f", {filtered} filtered (location)"
+        msg += f", {filtered} filtered (location/title)"
+    if wage_dropped:
+        msg += f", {wage_dropped} below wage floor"
     log.info(msg)
 
     return {"new": new, "existing": existing, "errors": 0, "filtered": filtered, "total": before, "label": label}
@@ -326,6 +360,8 @@ def search_jobs(
 
     if "linkedin" in sites:
         kwargs["linkedin_fetch_description"] = True
+    if "zip_recruiter" in sites:  # local patch, BUGS.md #27
+        kwargs["fetch_description"] = True
 
     try:
         df = scrape_jobs(**kwargs)

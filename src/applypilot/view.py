@@ -42,9 +42,20 @@ def generate_dashboard(output_path: str | None = None) -> str:
         "SELECT COUNT(*) FROM jobs "
         "WHERE full_description IS NOT NULL AND application_url IS NOT NULL"
     ).fetchone()[0]
+    # Local patch (BUGS.md #32): rule-based skips (no LLM call) are tagged in score_reasoning
+    _skip_sql = ("(ltrim(score_reasoning, char(10)) LIKE 'OFF_TARGET_TITLE%' "
+                 "OR ltrim(score_reasoning, char(10)) LIKE 'CLEARANCE_REQUIRED%' "
+                 "OR ltrim(score_reasoning, char(10)) LIKE 'EXCLUDED_TITLE%' "
+                 "OR ltrim(score_reasoning, char(10)) LIKE 'LOW_WAGE%')")
     scored = conn.execute(
-        "SELECT COUNT(*) FROM jobs WHERE fit_score IS NOT NULL"
+        f"SELECT COUNT(*) FROM jobs WHERE fit_score IS NOT NULL AND NOT {_skip_sql}"
     ).fetchone()[0]
+    filtered_jobs = conn.execute(f"""
+        SELECT url, title, salary, location, site, full_description, application_url,
+               ltrim(score_reasoning, char(10)) AS reason, scored_at
+        FROM jobs WHERE fit_score = 0 AND {_skip_sql}
+        ORDER BY scored_at DESC, title
+    """).fetchall()
     high_fit = conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE fit_score >= 7"
     ).fetchone()[0]
@@ -195,6 +206,55 @@ def generate_dashboard(output_path: str | None = None) -> str:
     if current_score is not None:
         job_sections += "</div>"
 
+    # -- Filtered-out tab (local patch, BUGS.md #32) ------------------------
+    reason_meta = {
+        "OFF_TARGET_TITLE": ("Off-target title", "#a78bfa"),
+        "CLEARANCE_REQUIRED": ("Clearance required", "#f87171"),
+        "EXCLUDED_TITLE": ("Excluded title", "#fb923c"),
+        "LOW_WAGE": ("Below wage floor", "#facc15"),
+    }
+    reason_counts = {k: 0 for k in reason_meta}
+    filtered_rows = ""
+    for j in filtered_jobs:
+        reason_raw = (j["reason"] or "").split("\n")[0]
+        tag = next((k for k in reason_meta if reason_raw.startswith(k)), "OFF_TARGET_TITLE")
+        reason_counts[tag] += 1
+        label, rcolor = reason_meta[tag]
+        detail = reason_raw[len(tag):].lstrip(": ").strip()
+        if tag == "OFF_TARGET_TITLE":
+            detail = ""
+        title_raw = j["title"] or "Untitled"
+        site = j["site"] or ""
+        site_color = colors.get(site, "#6b7280")
+        desc = j["full_description"] or ""
+        checkbox = (f'<input type="checkbox" class="ft-pick" data-title="{escape(title_raw)}" onchange="updatePicked()">'
+                    if tag == "OFF_TARGET_TITLE" else '<span class="ft-pick-spacer"></span>')
+        meta = [f'<span class="meta-tag" style="background:{site_color}33;color:{site_color}">{escape(site)}</span>']
+        if j["salary"]:
+            meta.append(f'<span class="meta-tag salary">{escape(j["salary"])}</span>')
+        if j["location"]:
+            meta.append(f'<span class="meta-tag location">{escape(j["location"][:40])}</span>')
+        apply_html = (f'<a href="{escape(j["application_url"])}" class="apply-link" target="_blank">Apply</a>'
+                      if j["application_url"] else "")
+        filtered_rows += f"""
+        <div class="ft-row" data-reason="{tag}">
+          <div class="ft-main">
+            {checkbox}
+            <span class="reason-chip" style="background:{rcolor}22;color:{rcolor}">{label}</span>
+            <a href="{escape(j['url'] or '')}" class="job-title" target="_blank">{escape(title_raw)}</a>
+            <span class="ft-meta">{" ".join(meta)}</span>
+            {apply_html}
+          </div>
+          {f'<div class="ft-detail">{escape(detail[:220])}</div>' if detail else ''}
+          {"<details class='full-desc-details'><summary class='expand-btn'>Description (" + f'{len(desc):,}' + " chars)</summary><div class='full-desc'>" + escape(desc).replace(chr(10), '<br>') + "</div></details>" if desc else ""}
+        </div>"""
+    n_filtered = len(filtered_jobs)
+    reason_buttons = "".join(
+        f'<button class="filter-btn reason-btn{" active" if k == "OFF_TARGET_TITLE" else ""}" '
+        f'data-reason="{k}" onclick="filterReason(\'{k}\', this)">{reason_meta[k][0]} ({reason_counts[k]})</button>'
+        for k in reason_meta
+    ) + f'<button class="filter-btn reason-btn" data-reason="ALL" onclick="filterReason(\'ALL\', this)">All ({n_filtered})</button>'
+
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -288,6 +348,25 @@ def generate_dashboard(output_path: str | None = None) -> str:
   .expand-btn:hover {{ color: #93c5fd; }}
   .full-desc {{ font-size: 0.8rem; color: #cbd5e1; line-height: 1.6; margin-top: 0.5rem; padding: 0.75rem; background: #0f172a; border-radius: 8px; max-height: 400px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }}
 
+  /* Tabs + filtered-out list (local patch) */
+  .tabs {{ display: flex; gap: 0.5rem; margin-bottom: 1.5rem; border-bottom: 1px solid #334155; }}
+  .tab-btn {{ background: none; border: none; color: #94a3b8; padding: 0.6rem 1rem; cursor: pointer; font-size: 0.95rem; font-weight: 600; border-bottom: 3px solid transparent; }}
+  .tab-btn.active {{ color: #e2e8f0; border-bottom-color: #60a5fa; }}
+  .tab-note {{ color: #94a3b8; font-size: 0.85rem; margin-bottom: 1rem; line-height: 1.5; }}
+  .tab-note code {{ background: #334155; padding: 0.05rem 0.35rem; border-radius: 4px; color: #e2e8f0; }}
+  .ft-row {{ background: #1e293b; border-radius: 8px; padding: 0.6rem 0.9rem; margin-bottom: 0.4rem; }}
+  .ft-main {{ display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }}
+  .ft-main .apply-link {{ margin-left: auto; }}
+  .ft-pick, .ft-pick-spacer {{ width: 1rem; height: 1rem; flex-shrink: 0; }}
+  .reason-chip {{ font-size: 0.7rem; padding: 0.15rem 0.5rem; border-radius: 4px; font-weight: 600; white-space: nowrap; }}
+  .ft-meta {{ display: inline-flex; gap: 0.35rem; flex-wrap: wrap; }}
+  .ft-detail {{ font-size: 0.75rem; color: #94a3b8; font-style: italic; margin: 0.35rem 0 0 1.6rem; }}
+  .ft-row .full-desc-details {{ margin: 0.3rem 0 0 1.6rem; }}
+  .copy-bar {{ position: sticky; top: 0; z-index: 5; background: #0f172a; padding: 0.6rem 0; margin-bottom: 0.5rem; display: flex; gap: 0.75rem; align-items: center; }}
+  .copy-btn {{ background: #60a5fa; color: #0f172a; border: none; padding: 0.45rem 0.9rem; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 0.8rem; }}
+  .copy-btn:disabled {{ background: #334155; color: #64748b; cursor: default; }}
+  .copy-out {{ width: 100%; background: #1e293b; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; font-family: ui-monospace, monospace; font-size: 0.8rem; padding: 0.5rem; margin-bottom: 0.75rem; }}
+
   .hidden {{ display: none !important; }}
   .job-count {{ color: #94a3b8; font-size: 0.85rem; margin-bottom: 1rem; }}
 
@@ -310,6 +389,32 @@ def generate_dashboard(output_path: str | None = None) -> str:
   <div class="stat-card stat-scored"><div class="stat-num">{scored}</div><div class="stat-label">Scored by LLM</div></div>
   <div class="stat-card stat-high"><div class="stat-num">{high_fit}</div><div class="stat-label">Strong Fit (7+)</div></div>
 </div>
+
+<div class="tabs">
+  <button class="tab-btn active" data-tab="scored" onclick="showTab('scored', this)">Scored (5+)</button>
+  <button class="tab-btn" data-tab="filtered" onclick="showTab('filtered', this)">Filtered out &mdash; no LLM ({n_filtered})</button>
+</div>
+
+<div id="tab-filtered" class="hidden">
+  <p class="tab-note">Jobs skipped by rules before reaching the LLM. To rescue <b>off-target titles</b>: tick them,
+  click <b>Copy</b>, paste the lines under <code>include_titles:</code> in <code>~/.applypilot/searches.yaml</code>, then run
+  <code>applypilot run score</code> &mdash; they are re-queued and scored. Other reasons are controlled by
+  <code>exclude_titles</code>, <code>skip_required_clearance</code>, and <code>min_salary</code>.</p>
+  <div class="filters">
+    <span class="filter-label">Reason:</span>
+    {reason_buttons}
+    <span class="filter-label" style="margin-left:1rem">Search:</span>
+    <input type="text" class="search-input" placeholder="Filter by title, site..." oninput="filterFt(this.value)">
+  </div>
+  <div class="copy-bar">
+    <button class="copy-btn" id="copy-btn" onclick="copyPicked()" disabled>Copy include_titles lines (0)</button>
+    <span id="ft-count" class="job-count" style="margin:0"></span>
+  </div>
+  <textarea id="copy-out" class="copy-out hidden" rows="4" readonly></textarea>
+  {filtered_rows if filtered_rows else '<p class="tab-note">Nothing filtered yet &mdash; rule-based skips appear here after <code>applypilot run score</code>.</p>'}
+</div>
+
+<div id="tab-scored">
 
 <div class="filters">
   <span class="filter-label">Score:</span>
@@ -335,8 +440,58 @@ def generate_dashboard(output_path: str | None = None) -> str:
 <div id="job-count" class="job-count"></div>
 
 {job_sections}
+</div>
 
 <script>
+// -- Tabs + filtered-out list (local patch, BUGS.md #32) --
+let ftReason = 'OFF_TARGET_TITLE';
+let ftText = '';
+function showTab(name, btn) {{
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tab-scored').classList.toggle('hidden', name !== 'scored');
+  document.getElementById('tab-filtered').classList.toggle('hidden', name !== 'filtered');
+}}
+function filterReason(reason, btn) {{
+  ftReason = reason;
+  document.querySelectorAll('.reason-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  applyFt();
+}}
+function filterFt(text) {{ ftText = text.toLowerCase(); applyFt(); }}
+function applyFt() {{
+  let shown = 0, total = 0;
+  document.querySelectorAll('.ft-row').forEach(row => {{
+    total++;
+    const ok = (ftReason === 'ALL' || row.dataset.reason === ftReason) &&
+               (!ftText || row.querySelector('.ft-main').textContent.toLowerCase().includes(ftText));
+    row.classList.toggle('hidden', !ok);
+    if (ok) shown++;
+  }});
+  const el = document.getElementById('ft-count');
+  if (el) el.textContent = `Showing ${{shown}} of ${{total}}`;
+}}
+function updatePicked() {{
+  const n = document.querySelectorAll('.ft-pick:checked').length;
+  const b = document.getElementById('copy-btn');
+  b.disabled = !n;
+  b.textContent = `Copy include_titles lines (${{n}})`;
+}}
+function copyPicked() {{
+  // Plain phrase = whole-word, case-insensitive match (title_filter.py); JSON string = valid YAML.
+  const titles = [...new Set([...document.querySelectorAll('.ft-pick:checked')].map(c => c.dataset.title.trim()))];
+  const text = titles.map(t => '  - ' + JSON.stringify(t)).join('\\n');
+  const out = document.getElementById('copy-out');
+  out.value = text; out.classList.remove('hidden');
+  out.rows = Math.min(Math.max(titles.length, 2), 12);
+  out.select();
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(
+    () => {{ document.getElementById('copy-btn').textContent = `Copied ${{titles.length}} line(s)`; }},
+    () => {{ document.execCommand('copy'); }}
+  );
+}}
+applyFt();
+
 let minScore = 0;
 let searchText = '';
 

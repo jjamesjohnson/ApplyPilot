@@ -323,6 +323,43 @@ def status() -> None:
 
 
 @app.command()
+def review(
+    min_score: int = typer.Option(7, "--min-score", help="Only review jobs scored at least this."),
+    redo: bool = typer.Option(False, "--redo", help="Also revisit jobs you already approved/rejected."),
+    limit: int = typer.Option(0, "--limit", "-l", help="Stop after this many jobs (0 = all)."),
+    summary: bool = typer.Option(False, "--summary", help="Print approved/rejected/pending counts and exit."),
+    approve: Optional[str] = typer.Option(None, "--approve", help="Approve one job by URL (non-interactive)."),
+    reject: Optional[str] = typer.Option(None, "--reject", help="Reject one job by URL (non-interactive)."),
+) -> None:
+    """Approve or reject jobs one by one before tailoring/applying (local patch)."""
+    _bootstrap()
+    from applypilot import review as rv
+    from applypilot.database import get_connection
+
+    conn = get_connection()
+    rv.ensure_columns(conn)
+    for target, status in ((approve, rv.APPROVED), (reject, rv.REJECTED)):
+        if target:
+            row = conn.execute("SELECT url, title FROM jobs WHERE url = ? OR application_url = ?",
+                               (target, target)).fetchone()
+            if not row:
+                console.print(f"[red]No job with URL {target}[/red]")
+                raise typer.Exit(code=1)
+            rv.set_status(conn, row["url"], status)
+            console.print(f"{status}: {row['title']}")
+    if approve or reject:
+        return
+    if summary:
+        c = rv.counts(conn, min_score)
+        gate = "[green]on[/green]" if rv.required() else "[yellow]off[/yellow]"
+        console.print(f"Score >= {min_score}: [green]{c.get('approved', 0)} approved[/green], "
+                      f"[red]{c.get('rejected', 0)} rejected[/red], {c.get('pending', 0)} awaiting review "
+                      f"| require_approval: {gate}")
+        return
+    rv.interactive(min_score=min_score, redo=redo, limit=limit)
+
+
+@app.command()
 def dashboard() -> None:
     """Generate and open the HTML dashboard in your browser."""
     _bootstrap()
@@ -451,6 +488,105 @@ def doctor() -> None:
         console.print("[dim]  → Tier 3 unlocks: auto-apply (needs Claude Code CLI + Chrome + Node.js)[/dim]")
 
     console.print()
+
+
+# ---------------------------------------------------------------------------
+# Local patch: Workday site list + rotation ledger
+# ---------------------------------------------------------------------------
+
+workday_app = typer.Typer(help="Workday career sites: import links, see the rotation, search now.",
+                          no_args_is_help=True)
+app.add_typer(workday_app, name="workday")
+
+
+@workday_app.command("import")
+def workday_import(
+    file: str = typer.Argument(..., help="Text file with one Workday career-site link per line."),
+) -> None:
+    """Add Workday career-site links to ~/.applypilot/employers.yaml."""
+    from pathlib import Path
+    from applypilot.discovery.workday import import_workday_urls
+
+    _bootstrap()
+    path = Path(file).expanduser()
+    if not path.exists():
+        console.print(f"[red]No such file:[/red] {path}")
+        raise typer.Exit(code=1)
+    r = import_workday_urls(path.read_text(encoding="utf-8"))
+    console.print(f"Added [bold]{len(r['added'])}[/bold] Workday sites to {r['path']} "
+                  f"({r['known']} already on the list).")
+    if r["skipped"]:
+        console.print(f"[yellow]Skipped {len(r['skipped'])} links that don't name a Workday career site "
+                      f"(expected https://<company>.wdN.myworkdayjobs.com/[en-US/]<SiteName>):[/yellow]")
+        for line in r["skipped"]:
+            console.print(f"  [dim]{line}[/dim]")
+
+
+@workday_app.command("status")
+def workday_status(
+    all_rows: bool = typer.Option(False, "--all", "-a", help="List every site, not just the next ones."),
+) -> None:
+    """Show the rotation: which sites go next and how the last searches went."""
+    from datetime import datetime
+    from applypilot.database import get_connection
+    from applypilot.discovery.workday import (
+        backoff_seconds, board_key, ledger_rows, load_employers, pick_boards, workday_settings,
+    )
+
+    _bootstrap()
+    employers = load_employers()
+    settings = workday_settings()
+    conn = get_connection()
+    rows = ledger_rows(conn)
+    order = pick_boards(conn, employers, 0)
+    n = int(settings["boards_per_run"])
+    never = sum(1 for e in employers.values() if board_key(e) not in rows)
+    console.print(f"[bold]{len(employers)}[/bold] Workday sites, {never} never searched. "
+                  f"{n if n > 0 else 'All'} per run "
+                  f"({'quoted' if settings.get('quote_queries', True) else 'unquoted'} queries, "
+                  f"max {settings['max_pages']} pages each).")
+
+    table = Table(show_header=True, header_style="bold")
+    for col in ("#", "Site", "Last searched", "Result", "Found", "New"):
+        table.add_column(col)
+    keys = order + [k for k in employers if k not in order]
+    shown = keys if all_rows else keys[: max(n, 5) * 2]
+    for i, key in enumerate(shown, 1):
+        emp = employers[key]
+        row = rows.get(board_key(emp)) or {}
+        when = (row.get("last_checked_at") or "")[:16].replace("T", " ") or "never"
+        result = row.get("last_status") or ""
+        if row.get("fail_count", 0) >= 3:
+            result += f" ×{row['fail_count']}, paused {backoff_seconds(row['fail_count']) / 86400:.0f}d"
+        if row.get("last_error") and result != "ok":
+            result += f" [dim]{row['last_error'][:60]}[/dim]"
+        mark = str(i) if key in order[: n if n > 0 else len(order)] else ("·" if key in order else "paused")
+        table.add_row(mark, f"{emp['name']} [dim]{board_key(emp)}[/dim]", when, result,
+                      "" if row.get("last_found") is None else str(row["last_found"]),
+                      "" if row.get("last_new") is None else str(row["last_new"]))
+    console.print(table)
+    if not all_rows and len(keys) > len(shown):
+        console.print(f"[dim]{len(keys) - len(shown)} more; use --all to list them.[/dim]")
+
+
+@workday_app.command("run")
+def workday_run(
+    boards: Optional[int] = typer.Option(None, "--boards", "-n", help="Sites to search this run (default: workday.boards_per_run)."),
+    site: Optional[list[str]] = typer.Option(None, "--site", "-s", help="Search this employer key now (repeatable)."),
+) -> None:
+    """Search the next Workday sites in the rotation now (Workday only, no JobSpy)."""
+    from applypilot.discovery.workday import run_workday_discovery
+
+    _bootstrap()
+    r = run_workday_discovery(boards=boards, only=site or None)
+    for b in r.get("boards", []):
+        console.print(f"  {b['name']}: {b['found']} found, {b['new']} new")
+    console.print(f"[bold]Workday:[/bold] {r.get('found', 0)} found, {r.get('new', 0)} new.")
+    for err in r.get("errors", []):
+        console.print(f"  [yellow]{err}[/yellow]")
+    if r.get("rate_limited"):
+        console.print("[yellow]Workday said too many requests, so this round stopped early. "
+                      "The sites not reached keep their place for the next run.[/yellow]")
 
 
 if __name__ == "__main__":

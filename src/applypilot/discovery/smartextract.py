@@ -106,6 +106,16 @@ def _store_jobs_filtered(
         if not _location_ok(job.get("location"), accept_locs, reject_locs):
             filtered += 1
             continue
+        # Local patch: exclude_titles
+        from applypilot.title_filter import excluded_by
+        if excluded_by(job.get("title")):
+            filtered += 1
+            continue
+        # Local patch: min_salary wage floor
+        from applypilot.salary import discovery_below_floor
+        if discovery_below_floor(None, job.get("description"), job.get("salary")) is not None:
+            filtered += 1
+            continue
         try:
             conn.execute(
                 "INSERT INTO jobs (url, title, salary, description, location, site, strategy, discovered_at) "

@@ -148,6 +148,9 @@ _ALL_COLUMNS: dict[str, str] = {
     "url": "TEXT PRIMARY KEY",
     "title": "TEXT",
     "salary": "TEXT",
+    "salary_min": "INTEGER",     # local patch: annualised USD (applypilot/salary.py)
+    "salary_max": "INTEGER",     # local patch
+    "salary_period": "TEXT",     # local patch: yr | hr | mo as posted
     "description": "TEXT",
     "location": "TEXT",
     "site": "TEXT",
@@ -180,6 +183,9 @@ _ALL_COLUMNS: dict[str, str] = {
     "apply_duration_ms": "INTEGER",
     "apply_task_id": "TEXT",
     "verification_confidence": "TEXT",
+    # Local patch (BUGS.md #33): manual approval gate (applypilot/review.py)
+    "review_status": "TEXT",
+    "reviewed_at": "TEXT",
 }
 
 
@@ -400,6 +406,11 @@ def get_jobs_by_stage(conn: sqlite3.Connection | None = None,
 
     where = conditions.get(stage, "1=1")
     params: list = []
+
+    # Local patch (BUGS.md #33): require_approval gate for tailor/apply stages
+    if stage in ("pending_tailor", "pending_apply"):
+        from applypilot.review import gate_sql
+        where += gate_sql(conn)
 
     if "?" in where and min_score is not None:
         params.append(min_score)

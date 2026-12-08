@@ -15,6 +15,7 @@ import logging
 import re
 import sqlite3
 import time
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from urllib.parse import urljoin
@@ -367,6 +368,51 @@ def extract_description_deterministic(page) -> str | None:
     return None
 
 
+# -- Cloudflare-fronted sites: TLS-impersonated HTTP fetch (BUGS.md #27, local patch) --
+# ZipRecruiter serves a Cloudflare challenge ("Just a moment...", HTTP 403) to headless
+# Chromium, so every job fell through to Tier 3 and the LLM got an empty challenge page.
+# curl_cffi impersonating Safari passes the check (same trick JobSpy uses for search).
+
+CURL_SITES = {"zip_recruiter"}
+CF_CHALLENGE_TITLES = ("just a moment", "attention required", "performing security verification")
+
+
+def scrape_ziprecruiter_curl(url: str) -> dict:
+    """Fetch a ZipRecruiter job page via curl_cffi(safari) and read jobDetails."""
+    from curl_cffi import requests as curl_requests
+    from jobspy.ziprecruiter.util import page_values
+
+    result: dict = {"full_description": None, "application_url": None,
+                    "status": "error", "tier_used": None, "error": None}
+    t0 = time.time()
+    kwargs: dict = {"impersonate": "safari", "allow_redirects": True, "timeout": 45}
+    if _PROXY_CONFIG:
+        proxy = "http://" + _PROXY_CONFIG["jobspy"]
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+    try:
+        resp = curl_requests.get(url, **kwargs)
+        if resp.status_code != 200:
+            title = re.search(r"<title>(.*?)</title>", resp.text or "", re.S | re.I)
+            blocked = title and any(t in title.group(1).lower() for t in CF_CHALLENGE_TITLES)
+            result["error"] = f"cloudflare challenge (HTTP {resp.status_code})" if blocked \
+                else f"HTTP {resp.status_code}"
+        else:
+            details = page_values(resp.text, "jobDetails")["jobDetails"]
+            html = details.get("htmlFullDescription") if isinstance(details, dict) else None
+            desc = clean_description(html) if html else None
+            if desc:
+                result["full_description"] = desc
+                result["tier_used"] = 2  # deterministic, 0 tokens
+                # application_url left None -> UPDATE keeps the URL JobSpy stored at discovery
+                result["status"] = "ok"
+            else:
+                result["error"] = "no htmlFullDescription in jobDetails"
+    except Exception as e:
+        result["error"] = f"curl fetch failed: {str(e)[:180]}"
+    result["elapsed"] = time.time() - t0
+    return result
+
+
 # -- Tier 3: LLM extraction -------------------------------------------------
 
 DETAIL_EXTRACT_PROMPT = """You are extracting job details from a single job posting page.
@@ -522,6 +568,7 @@ SITE_DELAYS = {
     "CareerJet Canada": 3.0,
     "Hacker News Jobs": 1.0,
     "BuiltIn Remote": 2.0,
+    "zip_recruiter": 3.0,
 }
 
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
@@ -588,6 +635,20 @@ def scrape_detail_page(page, url: str) -> dict:
 
     tier2_apply = apply
 
+    # Don't pay for an LLM call on a bot-challenge page (BUGS.md #28, local patch)
+    try:
+        page_title = (page.title() or "").lower()
+    except Exception:
+        page_title = ""
+    challenge = any(t in page_title for t in CF_CHALLENGE_TITLES)
+    if challenge or (resp and resp.status == 403):
+        result["application_url"] = tier2_apply
+        result["status"] = "partial" if tier2_apply else "error"
+        result["error"] = None if tier2_apply else \
+            f"cloudflare/bot challenge (HTTP {resp.status if resp else '?'}) - LLM skipped"
+        result["elapsed"] = time.time() - t0
+        return result
+
     # Tier 3: LLM
     llm_result = extract_with_llm(page, url)
     result["full_description"] = llm_result.get("full_description")
@@ -632,18 +693,22 @@ def scrape_site_batch(
     now = datetime.now(timezone.utc).isoformat()
 
     try:
-        with sync_playwright() as p:
-            launch_opts: dict = {"headless": True}
-            if _PROXY_CONFIG:
-                launch_opts["proxy"] = _PROXY_CONFIG["playwright"]
-            browser = p.chromium.launch(**launch_opts)
-            context = browser.new_context(user_agent=UA)
-            page = context.new_page()
+        use_curl = site in CURL_SITES
+        with ExitStack() as stack:
+            page = browser = None
+            if not use_curl:
+                p = stack.enter_context(sync_playwright())
+                launch_opts: dict = {"headless": True}
+                if _PROXY_CONFIG:
+                    launch_opts["proxy"] = _PROXY_CONFIG["playwright"]
+                browser = p.chromium.launch(**launch_opts)
+                context = browser.new_context(user_agent=UA)
+                page = context.new_page()
 
             for i, (url, title) in enumerate(jobs):
                 log.info("[%d/%d] %s", i + 1, len(jobs), title[:50] if title else url[:50])
 
-                result = scrape_detail_page(page, url)
+                result = scrape_ziprecruiter_curl(url) if use_curl else scrape_detail_page(page, url)
                 stats["processed"] += 1
 
                 tier = result.get("tier_used")
@@ -664,7 +729,7 @@ def scrape_site_batch(
                 if status in ("ok", "partial"):
                     stats[status] += 1
                     conn.execute(
-                        "UPDATE jobs SET full_description = ?, application_url = ?, "
+                        "UPDATE jobs SET full_description = ?, application_url = COALESCE(?, application_url), "
                         "detail_scraped_at = ?, detail_error = NULL WHERE url = ?",
                         (result.get("full_description"), result.get("application_url"), now, url),
                     )
@@ -680,7 +745,8 @@ def scrape_site_batch(
                 if i < len(jobs) - 1:
                     time.sleep(delay)
 
-            browser.close()
+            if browser:
+                browser.close()
     finally:
         if own_conn:
             conn.close()
