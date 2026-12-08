@@ -575,12 +575,35 @@ def _full_crawl(
     total_errors = 0
     completed = 0
 
+    # Local patch #37: rotate through searches across runs
+    all_searches = len(searches)
+    per_run = int(rotation_settings(search_cfg).get("searches_per_run") or 0)
+    ledger = get_connection()
+    if per_run > 0:
+        searches = pick_searches(ledger, searches, per_run)
+        cycle = -(-all_searches // per_run)
+        log.info("Rotation: %d of %d searches this run (full cycle every %d runs)",
+                 len(searches), all_searches, cycle)
+        for s in searches:
+            log.info("  - %s", search_key(s))
+
+    rot = rotation_settings(search_cfg)
     for s in searches:
+        h_old = hours_old
+        if per_run > 0 and rot.get("catch_up", True):
+            h_old = search_hours_old(ledger, s, hours_old, int(rot.get("max_hours_old") or hours_old))
+            if h_old != hours_old:
+                log.info("[%s] last searched >%dh ago: hours_old %d -> %d",
+                         search_key(s), hours_old, hours_old, h_old)
         result = _run_one_search(
-            s, sites, results_per_site, hours_old,
+            s, sites, results_per_site, h_old,
             proxy_config, defaults, max_retries,
             accept_locs, reject_locs, glassdoor_map,
         )
+        try:
+            record_search(ledger, s, result)
+        except sqlite3.Error as e:
+            log.warning("Could not record search %s: %s", search_key(s), e)
         completed += 1
         total_new += result["new"]
         total_existing += result["existing"]
@@ -603,7 +626,116 @@ def _full_crawl(
         "errors": total_errors,
         "db_total": db_total,
         "queries": len(searches),
+        "queries_total": all_searches,
     }
+
+
+# -- LOCAL PATCH #37: search rotation ---------------------------------------
+# Each discover runs only `jobspy.searches_per_run` of the query x location
+# searches: never-searched first (by tier, then config order), then the one
+# searched longest ago. Searches that fail 3+ times in a row back off 1, 2, 4
+# ... up to 14 days (same ledger pattern as Workday's boards_per_run). Spreads
+# requests across runs instead of bursting every board with every search.
+# searches_per_run: 0 = original behaviour (every search every run).
+
+SEARCH_LEDGER_SQL = """
+CREATE TABLE IF NOT EXISTS jobspy_searches (
+    search_key TEXT PRIMARY KEY,
+    query TEXT,
+    location TEXT,
+    remote INTEGER,
+    last_checked_at TEXT,
+    last_status TEXT,
+    last_error TEXT,
+    last_found INTEGER,
+    last_new INTEGER,
+    fail_count INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+DEFAULT_ROTATION = {"searches_per_run": 0, "max_hours_old": 168, "catch_up": True}
+
+
+def rotation_settings(search_cfg: dict | None = None) -> dict:
+    if search_cfg is None:
+        search_cfg = config.load_search_config() or {}
+    out = dict(DEFAULT_ROTATION)
+    out.update({k: v for k, v in (search_cfg.get("jobspy") or {}).items() if v is not None})
+    return out
+
+
+def search_key(s: dict) -> str:
+    return f"{s['query']}|{s['location']}|{'remote' if s.get('remote') else 'onsite'}"
+
+
+def _search_backoff(fail_count: int) -> float:
+    return 0.0 if fail_count < 3 else min(2 ** (fail_count - 3), 14) * 86400.0
+
+
+def _iso_ts(value: str | None) -> float | None:
+    try:
+        return datetime.fromisoformat(value).timestamp() if value else None
+    except ValueError:
+        return None
+
+
+def pick_searches(conn: sqlite3.Connection, searches: list[dict], n: int,
+                  now: float | None = None) -> list[dict]:
+    """Up to n due searches: never-run first (tier, config order), then oldest."""
+    now = time.time() if now is None else now
+    conn.executescript(SEARCH_LEDGER_SQL)
+    rows = {r[0]: r for r in conn.execute(
+        "SELECT search_key, last_checked_at, fail_count FROM jobspy_searches")}
+    due = []
+    for i, s in enumerate(searches):
+        row = rows.get(search_key(s))
+        last = _iso_ts(row[1]) if row else None
+        if last is None:
+            when = float("-inf")
+        else:
+            when = last + _search_backoff(row[2] or 0)
+            if when > now:
+                continue
+        due.append((when, s.get("tier", 0), i))
+    due.sort()
+    picked = [searches[i] for _, _, i in due]
+    return picked[:n] if n > 0 else picked
+
+
+def search_hours_old(conn: sqlite3.Connection, s: dict, hours_old: int,
+                     max_hours_old: int, now: float | None = None) -> int:
+    """hours_old widened to cover the gap since this search last succeeded.
+
+    Never-run searches and recent ones use the configured hours_old; a search
+    last run 4 days ago asks for ~4.5 days, capped at max_hours_old.
+    """
+    now = time.time() if now is None else now
+    conn.executescript(SEARCH_LEDGER_SQL)
+    row = conn.execute(
+        "SELECT last_checked_at FROM jobspy_searches WHERE search_key = ? AND last_status = 'ok'",
+        (search_key(s),)).fetchone()
+    last = _iso_ts(row[0]) if row else None
+    if last is None:
+        return hours_old
+    gap = int((now - last) / 3600) + 12
+    return max(hours_old, min(gap, max(hours_old, max_hours_old)))
+
+
+def record_search(conn: sqlite3.Connection, s: dict, result: dict) -> None:
+    conn.executescript(SEARCH_LEDGER_SQL)
+    now = datetime.now(timezone.utc).isoformat()
+    ok = not result.get("errors")
+    conn.execute(
+        "INSERT INTO jobspy_searches (search_key, query, location, remote, last_checked_at, "
+        "last_status, last_error, last_found, last_new, fail_count) VALUES (?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(search_key) DO UPDATE SET last_checked_at=excluded.last_checked_at, "
+        "last_status=excluded.last_status, last_error=excluded.last_error, "
+        "last_found=excluded.last_found, last_new=excluded.last_new, "
+        "fail_count=CASE WHEN excluded.last_status='ok' THEN 0 ELSE jobspy_searches.fail_count + 1 END",
+        (search_key(s), s["query"], s["location"], int(bool(s.get("remote"))), now,
+         "ok" if ok else "error", None if ok else str(result.get("error") or "search failed")[:500],
+         result.get("total"), result.get("new"), 0 if ok else 1))
+    conn.commit()
 
 
 # -- Public entry point ------------------------------------------------------
