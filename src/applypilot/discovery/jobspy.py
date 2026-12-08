@@ -20,6 +20,38 @@ from applypilot.database import get_connection, init_db, store_jobs
 log = logging.getLogger(__name__)
 
 
+# -- LOCAL PATCH #36: ZipRecruiter cookie redirect -------------------------
+# ZipRecruiter (Cloudflare) answers the first search with a 307 back to the
+# same URL plus a `zrbc=` token, setting ziprecruiter_browser/__cf_bm cookies.
+# jobspy 1.5.0 builds its curl_cffi session with allow_redirects=False and
+# check_status() fails anything that is not 200, so every search logged
+# "response status code 307"; repeated cookie-less retries then drew
+# "403 (blocked: use a proxy)". Following the redirect inside the same session
+# keeps the cookies and the search returns 200. Scoped to the ZipRecruiter
+# module only -- other scrapers keep jobspy's no-redirect behaviour.
+
+def _patch_ziprecruiter_redirects() -> None:
+    try:
+        import jobspy.ziprecruiter as zr
+    except ImportError:  # jobspy layout changed; nothing to patch
+        return
+    orig = getattr(zr, "create_session", None)
+    if orig is None or getattr(orig, "_applypilot_follow", False):
+        return
+
+    def create_session(session, *args, **kwargs):
+        session = orig(session, *args, **kwargs)
+        if hasattr(session, "allow_redirects"):
+            session.allow_redirects = True
+        return session
+
+    create_session._applypilot_follow = True
+    zr.create_session = create_session
+
+
+_patch_ziprecruiter_redirects()
+
+
 # -- Proxy parsing -----------------------------------------------------------
 
 def parse_proxy(proxy_str: str) -> dict:
