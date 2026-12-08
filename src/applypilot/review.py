@@ -107,6 +107,7 @@ def decide(conn, url: str, action: str, stage: str | None = None, reason: str | 
       clear         back to undecided (review + reject fields; send approval untouched)
       send_approve  send gate approve (job must not be rejected)
       send_clear    remove send approval
+      reason        set/replace the reject_reason of an already-rejected job
     """
     ensure_columns(conn)
     row = conn.execute(f"SELECT {', '.join(_DECISION_COLS)} FROM jobs WHERE url = ?", (url,)).fetchone()
@@ -114,6 +115,7 @@ def decide(conn, url: str, action: str, stage: str | None = None, reason: str | 
         raise KeyError(url)
     prev = dict(zip(_DECISION_COLS, row))
     now = _now()
+    reason = clean_reason(reason)
     if action == "approve":
         sets = {"review_status": APPROVED, "reviewed_at": now, "rejected_stage": None, "reject_reason": None}
     elif action == "reject":
@@ -127,6 +129,11 @@ def decide(conn, url: str, action: str, stage: str | None = None, reason: str | 
         sets = {"send_status": APPROVED, "send_reviewed_at": now}
     elif action == "send_clear":
         sets = {"send_status": None, "send_reviewed_at": None}
+    elif action == "reason":
+        if prev["review_status"] != REJECTED:
+            raise ValueError("job is not rejected")
+        sets = {"reject_reason": reason}
+        stage = stage or prev["rejected_stage"]
     else:
         raise ValueError(f"unknown action {action!r}")
     conn.execute(f"UPDATE jobs SET {', '.join(f'{k} = ?' for k in sets)} WHERE url = ?",
@@ -136,6 +143,28 @@ def decide(conn, url: str, action: str, stage: str | None = None, reason: str | 
     if commit:
         conn.commit()
     return {**prev, **sets}
+
+
+REASON_MAX = 200
+
+
+def clean_reason(reason) -> str | None:
+    """Trim, collapse whitespace/control chars, cap length; '' -> None."""
+    if reason is None:
+        return None
+    text = " ".join(str(reason).split())[:REASON_MAX].strip()
+    return text or None
+
+
+def reason_suggestions(conn, presets=(), limit: int = 40) -> list[str]:
+    """Reasons used before (most used first), then presets not yet used."""
+    ensure_columns(conn)
+    used = [r[0] for r in conn.execute(
+        "SELECT reason, COUNT(*) n, MAX(id) last FROM job_events "
+        "WHERE action IN ('reject', 'reason') AND reason IS NOT NULL AND reason != '' "
+        "GROUP BY reason ORDER BY n DESC, last DESC LIMIT ?", (limit,))]
+    seen = {u.lower() for u in used}
+    return used + [p for p in presets if p.lower() not in seen]
 
 
 def undo(conn, url: str, source: str = "cli") -> dict | None:
