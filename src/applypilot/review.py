@@ -142,6 +142,7 @@ def undo(conn, url: str, source: str = "cli") -> dict | None:
     """Restore the values from before the latest non-undo decision on this job. Returns them, or None."""
     ensure_columns(conn)
     ev = conn.execute("SELECT id, prev_json FROM job_events WHERE url = ? AND action != 'undo' "
+                      "AND prev_json IS NOT NULL "
                       "AND id NOT IN (SELECT CAST(reason AS INTEGER) FROM job_events "
                       "WHERE url = ? AND action = 'undo') ORDER BY id DESC LIMIT 1",
                       (url, url)).fetchone()
@@ -155,6 +156,16 @@ def undo(conn, url: str, source: str = "cli") -> dict | None:
                  "VALUES (?, NULL, 'undo', ?, NULL, ?, ?)", (url, str(ev[0]), source, _now()))
     conn.commit()
     return prev
+
+
+def log_event(conn, url: str, action: str, stage: str | None = None, reason: str | None = None,
+              source: str = "cli", commit: bool = True) -> None:
+    """Audit-only event (retry, mark applied, ...). Has no prev_json, so undo() skips it."""
+    ensure_columns(conn)
+    conn.execute("INSERT INTO job_events (url, stage, action, reason, prev_json, source, at) "
+                 "VALUES (?, ?, ?, ?, NULL, ?, ?)", (url, stage, action, reason, source, _now()))
+    if commit:
+        conn.commit()
 
 
 def set_status(conn, url: str, status: str | None) -> None:
