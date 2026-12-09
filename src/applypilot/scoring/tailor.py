@@ -93,6 +93,8 @@ SKILLS: Reorder each category so the job's must-haves appear first.
 
 Reframe EVERY bullet for this role. Same real work, different angle. Every bullet must be reworded. Never copy verbatim.
 
+EXPERIENCE HEADERS: Each experience entry's header is "Title at Company", with the company name exactly as in the base resume. Do NOT write a subtitle for experience entries; location and dates are filled in from the base resume by code. Show the tools you used inside the bullets, not in a list under the header.
+
 PROJECTS: Reorder by relevance. Drop irrelevant projects entirely.
 
 BULLETS: Strong verb + what you built + quantified impact. Vary verbs (Built, Designed, Implemented, Reduced, Automated, Deployed, Operated, Optimized). Most relevant first. Max 4 per section.
@@ -114,7 +116,7 @@ BULLETS: Strong verb + what you built + quantified impact. Vary verbs (Built, De
 
 ## OUTPUT: Return ONLY valid JSON. No markdown fences. No commentary. No "here is" preamble.
 
-{{"title":"Role Title","summary":"2-3 tailored sentences.","skills":{{"Languages":"...","Frameworks":"...","DevOps & Infra":"...","Databases":"...","Tools":"..."}},"experience":[{{"header":"Title at Company","subtitle":"Tech | Dates","bullets":["bullet 1","bullet 2","bullet 3","bullet 4"]}}],"projects":[{{"header":"Project Name - Description","subtitle":"Tech | Dates","bullets":["bullet 1","bullet 2"]}}],"education":"{school} | {education_level}"}}"""
+{{"title":"Role Title","summary":"2-3 tailored sentences.","skills":{{"Languages":"...","Frameworks":"...","DevOps & Infra":"...","Databases":"...","Tools":"..."}},"experience":[{{"header":"Title at Company","bullets":["bullet 1","bullet 2","bullet 3","bullet 4"]}}],"projects":[{{"header":"Project Name - Description","subtitle":"Tech | Dates","bullets":["bullet 1","bullet 2"]}}],"education":"{school} | {education_level}"}}"""
 
 
 def _build_judge_prompt(profile: dict) -> str:
@@ -218,9 +220,64 @@ def extract_json(raw: str) -> dict:
     raise ValueError("No valid JSON found in LLM response")
 
 
+# ── Experience subtitles from the base resume (local patch #39) ──────────
+# Upstream asked the LLM for "subtitle":"Tech | Dates". Base resumes in the
+# "Company: / Title: / Location:" layout have no dates, so the model filled the
+# line with a keyword list plus "Current"/"Previous"/"1.5 years", and often
+# dropped the real location. The subtitle is now code-injected from the base
+# resume (Location | Dates); the LLM's subtitle for experience is never used.
+
+_BASE_FIELD_RE = re.compile(r"^(Company|Title|Location|Dates?)\s*:\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+
+def parse_base_jobs(resume_text: str) -> list[dict]:
+    """Return [{company, title, location, dates}] from the base resume's experience sections."""
+    jobs: list[dict] = []
+    cur: dict | None = None
+    in_exp = False
+    for line in (resume_text or "").splitlines():
+        s = line.strip()
+        if s.startswith("==") and s.endswith("=="):
+            in_exp = "EXPERIENCE" in s.upper()
+            cur = None
+            continue
+        if not in_exp:
+            continue
+        if s.startswith("---"):
+            cur = None
+            continue
+        m = _BASE_FIELD_RE.match(s)
+        if not m:
+            continue
+        key = m.group(1).lower().rstrip("s")
+        key = "dates" if key == "date" else key
+        if cur is None or (key == "company" and cur.get("company")):
+            cur = {}
+            jobs.append(cur)
+        cur.setdefault(key, m.group(2))
+    return [j for j in jobs if j.get("company")]
+
+
+def _experience_subtitle(header: str, base_jobs: list[dict]) -> str:
+    """Location | Dates of the base job whose company appears in the header ('' if none)."""
+    h = _norm(header)
+    best: dict | None = None
+    for job in base_jobs:
+        c = _norm(job.get("company", ""))
+        if c and c in h and (best is None or len(c) > len(_norm(best["company"]))):
+            best = job
+    if best is None:
+        return ""
+    return " | ".join(p for p in (best.get("location", ""), best.get("dates", "")) if p)
+
+
 # ── Resume Assembly (profile-driven header) ──────────────────────────────
 
-def assemble_resume_text(data: dict, profile: dict) -> str:
+def assemble_resume_text(data: dict, profile: dict, base_resume: str = "") -> str:
     """Convert JSON resume data to formatted plain text.
 
     Header (name, location, contact) is ALWAYS code-injected from the profile,
@@ -272,10 +329,12 @@ def assemble_resume_text(data: dict, profile: dict) -> str:
 
     # Experience
     lines.append("EXPERIENCE")
+    base_jobs = parse_base_jobs(base_resume)  # local patch #39
     for entry in data.get("experience", []):
         lines.append(sanitize_text(entry.get("header", "")))
-        if entry.get("subtitle"):
-            lines.append(sanitize_text(entry["subtitle"]))
+        subtitle = _experience_subtitle(entry.get("header", ""), base_jobs)
+        if subtitle:
+            lines.append(sanitize_text(subtitle))
         for b in entry.get("bullets", []):
             lines.append(f"- {sanitize_text(b)}")
         lines.append("")
@@ -419,12 +478,12 @@ def tailor_resume(
             if attempt < max_retries:
                 continue
             # Last attempt — assemble whatever we got
-            tailored = assemble_resume_text(data, profile)
+            tailored = assemble_resume_text(data, profile, resume_text)
             report["status"] = "failed_validation"
             return tailored, report
 
         # Assemble text (header injected by code, em dashes auto-fixed)
-        tailored = assemble_resume_text(data, profile)
+        tailored = assemble_resume_text(data, profile, resume_text)
 
         # Layer 2: LLM judge (catches subtle fabrication) — skipped in lenient mode
         if validation_mode == "lenient":
