@@ -62,7 +62,7 @@ def test_subtitle_comes_from_base_resume_not_llm():
     text = tailor.assemble_resume_text(DATA, {"personal": {"full_name": "T"}}, BASE)
     assert "MCP, REST APIs" not in text and "Current" not in text and "Previous" not in text
     assert "Go | 2 years" not in text
-    entries = pdf.parse_entries(text.split("EXPERIENCE\n", 1)[1].split("PROJECTS", 1)[0])
+    entries = pdf.parse_entries(text.split("EXPERIENCE\n", 1)[1].split("EDUCATION", 1)[0])
     assert [(e["title"], e["subtitle"]) for e in entries] == [
         ("Solutions Architect at Wellspring", "Remote"),
         ("Sr. Implementation Engineer at Apruve", "Minneapolis, MN | 2017-2019"),

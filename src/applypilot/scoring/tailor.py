@@ -65,6 +65,15 @@ def _build_tailor_prompt(profile: dict) -> str:
     # what will be rejected — the validator checks for these automatically.
     banned_str = ", ".join(BANNED_WORDS)
 
+    # local patch #40: only ask for a Projects section when the profile has real projects.
+    if projects:
+        projects_rule = "PROJECTS: Reorder by relevance. Drop irrelevant projects entirely."
+        projects_schema = ',"projects":[{"header":"Project Name - Description","subtitle":"Tech | Dates","bullets":["bullet 1","bullet 2"]}]'
+    else:
+        projects_rule = ("PROJECTS: The base resume has no projects. Do NOT add a projects key or section, "
+                         "and do not repeat work experience as projects.")
+        projects_schema = ""
+
     education = profile.get("experience", {})
     education_level = education.get("education_level", "")
 
@@ -95,7 +104,7 @@ Reframe EVERY bullet for this role. Same real work, different angle. Every bulle
 
 EXPERIENCE HEADERS: Each experience entry's header is "Title at Company", with the company name exactly as in the base resume. Do NOT write a subtitle for experience entries; location and dates are filled in from the base resume by code. Show the tools you used inside the bullets, not in a list under the header.
 
-PROJECTS: Reorder by relevance. Drop irrelevant projects entirely.
+{projects_rule}
 
 BULLETS: Strong verb + what you built + quantified impact. Vary verbs (Built, Designed, Implemented, Reduced, Automated, Deployed, Operated, Optimized). Most relevant first. Max 4 per section.
 
@@ -116,7 +125,7 @@ BULLETS: Strong verb + what you built + quantified impact. Vary verbs (Built, De
 
 ## OUTPUT: Return ONLY valid JSON. No markdown fences. No commentary. No "here is" preamble.
 
-{{"title":"Role Title","summary":"2-3 tailored sentences.","skills":{{"Languages":"...","Frameworks":"...","DevOps & Infra":"...","Databases":"...","Tools":"..."}},"experience":[{{"header":"Title at Company","bullets":["bullet 1","bullet 2","bullet 3","bullet 4"]}}],"projects":[{{"header":"Project Name - Description","subtitle":"Tech | Dates","bullets":["bullet 1","bullet 2"]}}],"education":"{school} | {education_level}"}}"""
+{{"title":"Role Title","summary":"2-3 tailored sentences.","skills":{{"Languages":"...","Frameworks":"...","DevOps & Infra":"...","Databases":"...","Tools":"..."}},"experience":[{{"header":"Title at Company","bullets":["bullet 1","bullet 2","bullet 3","bullet 4"]}}]{projects_schema},"education":"{school} | {education_level}"}}"""
 
 
 def _build_judge_prompt(profile: dict) -> str:
@@ -339,9 +348,12 @@ def assemble_resume_text(data: dict, profile: dict, base_resume: str = "") -> st
             lines.append(f"- {sanitize_text(b)}")
         lines.append("")
 
-    # Projects
-    lines.append("PROJECTS")
-    for entry in data.get("projects", []):
+    # Projects -- local patch #40: only when the profile lists real projects
+    # (preserved_projects); otherwise anything the LLM returns here is dropped.
+    projects = data.get("projects") if profile.get("resume_facts", {}).get("preserved_projects") else None
+    if projects:
+        lines.append("PROJECTS")
+    for entry in projects or []:
         lines.append(sanitize_text(entry.get("header", "")))
         if entry.get("subtitle"):
             lines.append(sanitize_text(entry["subtitle"]))
