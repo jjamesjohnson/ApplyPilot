@@ -465,6 +465,17 @@ def doctor() -> None:
         results.append(("CapSolver API key", "[dim]optional[/dim]",
                         "Set CAPSOLVER_API_KEY in .env for CAPTCHA solving"))
 
+    # Email for verification codes (local patch #41: IMAP/SMTP server replaces the Gmail MCP)
+    from applypilot.apply.mailserver import settings as _mail_settings
+    _mail = _mail_settings()
+    if _mail["password"]:
+        results.append(("Email (IMAP/SMTP)", ok_mark,
+                        f"{_mail['address']} via {_mail['imap_host']} "
+                        "(test: python -m applypilot.apply.mailserver --check)"))
+    else:
+        results.append(("Email (IMAP/SMTP)", warn_mark,
+                        "Set APPLY_EMAIL_PASSWORD in .env -- agent can't read verification codes"))
+
     # --- Render results ---
     console.print()
     console.print("[bold]ApplyPilot Doctor[/bold]\n")

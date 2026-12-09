@@ -75,9 +75,12 @@ def _make_mcp_config(cdp_port: int) -> dict:
                     f"--viewport-size={config.DEFAULTS['viewport']}",
                 ],
             },
-            "gmail": {
-                "command": "npx",
-                "args": ["-y", "@gongrzhe/server-gmail-autoauth-mcp"],
+            # local patch #41: stdlib IMAP/SMTP server (iCloud by default) replaces the Gmail MCP.
+            # Credentials come from the environment / APPLYPILOT_DIR/.env, never from this file.
+            "email": {
+                "command": sys.executable,
+                "args": ["-m", "applypilot.apply.mailserver"],
+                "env": {"APPLYPILOT_DIR": str(config.APP_DIR)},
             },
         }
     }
@@ -348,16 +351,6 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         "--mcp-config", str(mcp_config_path),
         "--permission-mode", "bypassPermissions",
         "--no-session-persistence",
-        "--disallowedTools", (
-            "mcp__gmail__draft_email,mcp__gmail__modify_email,"
-            "mcp__gmail__delete_email,mcp__gmail__download_attachment,"
-            "mcp__gmail__batch_modify_emails,mcp__gmail__batch_delete_emails,"
-            "mcp__gmail__create_label,mcp__gmail__update_label,"
-            "mcp__gmail__delete_label,mcp__gmail__get_or_create_label,"
-            "mcp__gmail__list_email_labels,mcp__gmail__create_filter,"
-            "mcp__gmail__list_filters,mcp__gmail__get_filter,"
-            "mcp__gmail__delete_filter"
-        ),
         "--output-format", "stream-json",
         "--verbose", "-",
     ]
@@ -426,7 +419,7 @@ def run_job(job: dict, port: int, worker_id: int = 0,
                                 name = (
                                     block.get("name", "")
                                     .replace("mcp__playwright__", "")
-                                    .replace("mcp__gmail__", "gmail:")
+                                    .replace("mcp__email__", "email:")
                                 )
                                 inp = block.get("input", {})
                                 if "url" in inp:
