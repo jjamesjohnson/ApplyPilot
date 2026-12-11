@@ -244,6 +244,13 @@ def mark_result(url: str, status: str, error: str | None = None,
     conn.commit()
 
 
+def record_dry_run(url: str, duration_ms: int | None = None) -> None:
+    """local patch #48: log a passed dry run (form filled, not submitted) without changing the job's status."""
+    from applypilot.review import log_event
+    secs = f"{round(duration_ms / 1000)}s" if duration_ms else None
+    log_event(get_connection(), url, "dry_run_ok", stage="apply", reason=secs, source="apply")
+
+
 def release_lock(url: str) -> None:
     """Release the in_progress lock without changing status."""
     conn = get_connection()
@@ -508,8 +515,20 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         def _clean_reason(s: str) -> str:
             return re.sub(r'[*`"]+$', '', s).strip()
 
+        code, detail = parse_result(output)  # local patch #48
+
+        # local patch #48: a dry run never counts as applied, whatever the agent wrote.
+        if dry_run and code in ("DRY_RUN", "APPLIED"):
+            add_event(f"[W{worker_id}] DRY RUN OK ({elapsed}s): {job['title'][:30]}")
+            update_state(worker_id, status="dry_run", last_action=f"DRY RUN OK ({elapsed}s)")
+            return "dry_run", duration_ms
+        if not dry_run and code == "DRY_RUN":
+            add_event(f"[W{worker_id}] DRY_RUN result in a real run ({elapsed}s)")
+            update_state(worker_id, status="failed", last_action="dry_run result in real run")
+            return "failed:dry_run_result_in_real_run", duration_ms
+
         # local patch #46: required questions the profile/saved answers do not cover -> park the job
-        questions = answers_mod.parse_needs_input(output)
+        questions = answers_mod.parse_needs_input(output) if code == "NEEDS_INPUT" else None
         if questions is not None:
             if questions:
                 conn = get_connection()
@@ -522,33 +541,25 @@ def run_job(job: dict, port: int, worker_id: int = 0,
             update_state(worker_id, status="failed", last_action="needs_input: no questions")
             return "failed:needs_input_unparsed", duration_ms
 
-        for result_status in ["APPLIED", "EXPIRED", "CAPTCHA", "LOGIN_ISSUE"]:
-            if f"RESULT:{result_status}" in output:
-                add_event(f"[W{worker_id}] {result_status} ({elapsed}s): {job['title'][:30]}")
-                update_state(worker_id, status=result_status.lower(),
-                             last_action=f"{result_status} ({elapsed}s)")
-                return result_status.lower(), duration_ms
+        if code in ("APPLIED", "EXPIRED", "CAPTCHA", "LOGIN_ISSUE"):
+            add_event(f"[W{worker_id}] {code} ({elapsed}s): {job['title'][:30]}")
+            update_state(worker_id, status=code.lower(), last_action=f"{code} ({elapsed}s)")
+            return code.lower(), duration_ms
 
-        if "RESULT:FAILED" in output:
-            for out_line in output.split("\n"):
-                if "RESULT:FAILED" in out_line:
-                    reason = (
-                        out_line.split("RESULT:FAILED:")[-1].strip()
-                        if ":" in out_line[out_line.index("FAILED") + 6:]
-                        else "unknown"
-                    )
-                    reason = _clean_reason(reason)
-                    PROMOTE_TO_STATUS = {"captcha", "expired", "login_issue"}
-                    if reason in PROMOTE_TO_STATUS:
-                        add_event(f"[W{worker_id}] {reason.upper()} ({elapsed}s): {job['title'][:30]}")
-                        update_state(worker_id, status=reason,
-                                     last_action=f"{reason.upper()} ({elapsed}s)")
-                        return reason, duration_ms
-                    add_event(f"[W{worker_id}] FAILED ({elapsed}s): {reason[:30]}")
-                    update_state(worker_id, status="failed",
-                                 last_action=f"FAILED: {reason[:25]}")
-                    return f"failed:{reason}", duration_ms
-            return "failed:unknown", duration_ms
+        if code == "FAILED":
+            reason = _clean_reason(detail) if detail else "unknown"
+            if reason in {"captcha", "expired", "login_issue"}:
+                add_event(f"[W{worker_id}] {reason.upper()} ({elapsed}s): {job['title'][:30]}")
+                update_state(worker_id, status=reason, last_action=f"{reason.upper()} ({elapsed}s)")
+                return reason, duration_ms
+            add_event(f"[W{worker_id}] FAILED ({elapsed}s): {reason[:30]}")
+            update_state(worker_id, status="failed", last_action=f"FAILED: {reason[:25]}")
+            return f"failed:{reason}", duration_ms
+
+        if code:
+            add_event(f"[W{worker_id}] UNKNOWN RESULT {code} ({elapsed}s)")
+            update_state(worker_id, status="failed", last_action=f"unknown result {code[:20]}")
+            return f"failed:unknown_result_{code.lower()}", duration_ms
 
         add_event(f"[W{worker_id}] NO RESULT ({elapsed}s)")
         update_state(worker_id, status="failed", last_action=f"no result ({elapsed}s)")
@@ -570,6 +581,21 @@ def run_job(job: dict, port: int, worker_id: int = 0,
             _claude_procs.pop(worker_id, None)
         if proc is not None and proc.poll() is None:
             _kill_process_tree(proc.pid)
+
+
+# local patch #48: the result is the LAST line that starts with RESULT:<CODE> (markdown bullets/bold allowed).
+# A plain substring test matched sentences such as "I'm not emitting RESULT:APPLIED" and recorded a
+# dry run as applied.
+_RESULT_LINE = re.compile(r"^[\s>*_`#-]*RESULT:([A-Z_]+)(?::\s*([^\s*`\"]+))?", re.MULTILINE)
+
+
+def parse_result(output: str) -> tuple[str | None, str | None]:
+    """(CODE, detail) from the agent's final RESULT line, or (None, None) when there is none."""
+    matches = list(_RESULT_LINE.finditer(output or ""))
+    if not matches:
+        return None, None
+    m = matches[-1]
+    return m[1], (m[2] or None)
 
 
 # ---------------------------------------------------------------------------
@@ -670,6 +696,11 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
                 answers_mod.park_job(get_connection(), job["url"], n_q, duration_ms=duration_ms)
                 failed += 1
                 update_state(worker_id, jobs_failed=failed, jobs_done=applied + failed)
+            elif result == "dry_run" or (dry_run and result == "applied"):  # local patch #48
+                # Not sent: the job stays in Approved to send. The check is kept in job_events.
+                release_lock(job["url"])
+                record_dry_run(job["url"], duration_ms)
+                update_state(worker_id, jobs_done=applied + failed)
             elif result == "applied":
                 mark_result(job["url"], "applied", duration_ms=duration_ms)
                 applied += 1

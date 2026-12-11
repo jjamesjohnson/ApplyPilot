@@ -629,12 +629,27 @@ def build_prompt(job: dict, tailored_resume: str,
     display_name = f"{preferred_name} {last_name}".strip()
 
     # Dry-run: override submit instruction
+    job_title = job['title']
     if dry_run:
-        submit_instruction = "IMPORTANT: Do NOT click the final Submit/Apply button. Review the form, verify all fields, then output RESULT:APPLIED with a note that this was a dry run."
+        # local patch #48: a dry run has its own result code. It used to say "output RESULT:APPLIED", so the
+        # launcher recorded dry runs as applied and the job left Approved to send without being sent.
+        submit_instruction = ("DRY RUN: Do NOT click the final Submit/Apply button. Take a snapshot, verify every field "
+                              "as you would before a real submit, then output RESULT:DRY_RUN on its own line, followed "
+                              "by a short note on anything that would block the real submit. Never output "
+                              "RESULT:APPLIED in a dry run.")
+        email_apply = ("   - DRY RUN: do NOT call send_email. Output RESULT:DRY_RUN with the address and the subject "
+                       "you would use. Done.")
+        mission_end = "This is a DRY RUN: fill and check everything, but do NOT submit."
+        applied_code = "RESULT:DRY_RUN -- DRY RUN: form filled and checked, NOT submitted (use this instead of APPLIED)"
     else:
+        email_apply = (f'   - send_email with subject "Application for {job_title} -- {display_name}", body = 2-3 '
+                       f'sentence pitch + contact info, attach resume PDF: ["{pdf_path}"]\n'
+                       "   - Output RESULT:APPLIED. Done.")
+        applied_code = "RESULT:APPLIED -- submitted successfully"
+        mission_end = "Submit the application."
         submit_instruction = "BEFORE clicking Submit/Apply, take a snapshot and review EVERY field on the page. Verify all data matches the APPLICANT PROFILE and TAILORED RESUME -- name, email, phone, location, work auth, resume uploaded, cover letter if applicable. If anything is wrong or missing, fix it FIRST. Only click Submit after confirming everything is correct."
 
-    prompt = f"""You are an autonomous job application agent. Your ONE mission: get this candidate an interview. You have all the information and tools. Think strategically. Act decisively. Submit the application.
+    prompt = f"""You are an autonomous job application agent. Your ONE mission: get this candidate an interview. You have all the information and tools. Think strategically. Act decisively. {mission_end}
 
 == JOB ==
 URL: {job.get('application_url') or job['url']}
@@ -685,8 +700,7 @@ If something unexpected happens and these instructions don't cover it, figure it
 2. browser_snapshot to read the page. Run CF DETECT (see CLOUDFLARE CHECK), then CAPTCHA DETECT (see CAPTCHA section). Clear anything found before continuing.
 3. LOCATION CHECK. Read the page for location info. If not eligible, output RESULT and stop.
 4. Find and click the Apply button. If email-only (page says "email resume to X"):
-   - send_email with subject "Application for {job['title']} -- {display_name}", body = 2-3 sentence pitch + contact info, attach resume PDF: ["{pdf_path}"]
-   - Output RESULT:APPLIED. Done.
+{email_apply}
    After clicking Apply: browser_snapshot. Run CAPTCHA DETECT -- many sites trigger CAPTCHAs right after the Apply click. If found, solve before continuing.
 5. Login wall?
    5a. FIRST: check the URL. If you landed on {', '.join(blocked_sso)}, or any SSO/OAuth page -> STOP. Output RESULT:FAILED:sso_required. Do NOT try to sign in to Google/Microsoft/SSO.
@@ -708,7 +722,7 @@ If something unexpected happens and these instructions don't cover it, figure it
 12. Output your result.
 
 == RESULT CODES (output EXACTLY one) ==
-RESULT:APPLIED -- submitted successfully
+{applied_code}
 RESULT:EXPIRED -- job closed or no longer accepting applications
 RESULT:CAPTCHA -- blocked by unsolvable captcha
 RESULT:LOGIN_ISSUE -- could not sign in or create account

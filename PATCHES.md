@@ -98,3 +98,4 @@ Status: **FIXED** = bug fixed · **CHANGED** = behaviour changed on purpose · *
 | 45 | Apply agent answered desired salary with the posted midpoint | CHANGED |
 | 46 | Apply agent guessed answers to one-off required questions (notice period "0", total comp "Prefer not to answer") | CHANGED |
 | 47 | Apply runs exited with SIGKILL (-9) mid-job when anything else imported the launcher; Cancel/skip stopped the whole run | FIXED |
+| 48 | Dry runs were recorded as applied: the prompt told the agent to output `RESULT:APPLIED`, and the launcher matched `RESULT:APPLIED` anywhere in the output, even in "I'm not emitting RESULT:APPLIED". The job left *Approved to send* without being sent | FIXED |
