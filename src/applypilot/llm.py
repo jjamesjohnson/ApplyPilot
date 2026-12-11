@@ -7,10 +7,21 @@ Auto-detects provider from environment:
   LLM_URL         -> Local llama.cpp / Ollama compatible endpoint
 
 LLM_MODEL env var overrides the model name for any provider.
+
+Local patch #44: per-stage backends. The tailor, its judge, and cover letters
+run through the Claude Code CLI (`claude -p`) by default, so they use the
+Claude subscription and a stronger model. Everything else (scoring,
+enrichment, smart extract) stays on the HTTP provider above. See
+ClaudeCLIClient and get_client(stage) at the bottom of this file.
 """
 
+import json
 import logging
 import os
+import re
+import shutil
+import subprocess
+import tempfile
 import time
 
 import httpx
@@ -185,11 +196,16 @@ class LLMClient:
 
     # -- public API ---------------------------------------------------------
 
+    @property
+    def label(self) -> str:
+        return f"api/{self.model}"
+
     def chat(
         self,
         messages: list[dict],
         temperature: float = 0.0,
         max_tokens: int = 4096,
+        json_schema: dict | None = None,  # local patch #44: accepted for parity, ignored here
     ) -> str:
         """Send a chat completion request and return the assistant message text."""
         # Qwen3 optimization: prepend /no_think to skip chain-of-thought
@@ -281,15 +297,223 @@ class _GeminiCompatForbidden(Exception):
 
 
 # ---------------------------------------------------------------------------
+# Claude Code CLI backend (local patch #44)
+# ---------------------------------------------------------------------------
+
+class LLMUnavailable(RuntimeError):
+    """The backend cannot serve any request right now (not logged in, usage limit, CLI missing).
+
+    Batch loops stop on this instead of recording a failed attempt for every
+    remaining job, so the jobs are retried on the next run.
+    """
+
+
+class LLMAuthError(LLMUnavailable):
+    """Claude Code is not logged in, or the CLI is missing."""
+
+
+class LLMQuotaExhausted(LLMUnavailable):
+    """The Claude subscription usage limit was reached."""
+
+
+# stage -> (default backend, default model). Override per stage with
+# LLM_BACKEND_<STAGE>=api|claude-cli and CLAUDE_MODEL_<STAGE>=<model>.
+STAGE_DEFAULTS: dict[str, tuple[str, str]] = {
+    "tailor": ("claude-cli", "opus"),
+    "judge": ("claude-cli", "sonnet"),
+    "cover": ("claude-cli", "opus"),
+}
+
+_AUTH_RE = re.compile(r"not logged in|/login|invalid api key|oauth token|authenticat", re.I)
+_QUOTA_RE = re.compile(r"usage limit|hit your limit|limit reached|out of extra usage|weekly limit|session limit", re.I)
+_TRANSIENT_RE = re.compile(r"overloaded|timed? ?out|internal server error|service unavailable|rate.?limit|connection", re.I)
+_TRANSIENT_STATUS = {429, 500, 502, 503, 504, 529}
+
+# Variables that would send the CLI somewhere other than the subscription login,
+# or make it think it is nested inside another Claude Code session.
+_STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+              "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+class ClaudeCLIClient:
+    """Runs one `claude -p` per request, using whatever login Claude Code has.
+
+    Isolation: no tools, no MCP servers, no settings sources (so the user's
+    hooks and plugins do not load), an empty temp dir as cwd (no CLAUDE.md),
+    no saved session. The system message replaces Claude Code's own system
+    prompt. temperature and max_tokens have no CLI equivalent and are ignored.
+    """
+
+    def __init__(self, model: str, stage: str = "") -> None:
+        self.model = model
+        self.stage = stage
+        self.bin = os.environ.get("CLAUDE_CLI_BIN", "claude")
+        self.timeout = float(os.environ.get("CLAUDE_CLI_TIMEOUT", "300"))
+        self.effort = os.environ.get("CLAUDE_CLI_EFFORT", "").strip()
+        self.fallback = os.environ.get("CLAUDE_CLI_FALLBACK_MODEL", "sonnet").strip()
+        self.config_dir = os.environ.get("CLAUDE_CLI_CONFIG_DIR", "").strip()
+        self.use_schema = _env_flag("CLAUDE_CLI_JSON_SCHEMA", True)
+        self.retries = int(os.environ.get("CLAUDE_CLI_RETRIES", "3"))
+        self.backoff = float(os.environ.get("CLAUDE_CLI_BACKOFF", "15"))
+
+    @property
+    def label(self) -> str:
+        return f"claude-cli/{self.model}"
+
+    # -- helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _split(messages: list[dict]) -> tuple[str, str]:
+        system = "\n\n".join(m.get("content", "") for m in messages if m.get("role") == "system")
+        turns = [m for m in messages if m.get("role") != "system"]
+        if len(turns) == 1 and turns[0].get("role") == "user":
+            return system, turns[0].get("content", "")
+        # Multi-turn: render as a transcript (no current caller does this).
+        prompt = "\n\n".join(f"{m.get('role', 'user').upper()}:\n{m.get('content', '')}" for m in turns)
+        return system, prompt
+
+    def _command(self, system_file: str | None, json_schema: dict | None) -> list[str]:
+        cmd = [self.bin, "-p", "--model", self.model,
+               "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+               "--no-session-persistence", "--output-format", "json"]
+        if system_file:
+            cmd += ["--system-prompt-file", system_file]
+        if self.fallback and self.fallback != self.model:
+            cmd += ["--fallback-model", self.fallback]
+        if self.effort:
+            cmd += ["--effort", self.effort]
+        if json_schema and self.use_schema:
+            cmd += ["--json-schema", json.dumps(json_schema, separators=(",", ":"))]
+        return cmd
+
+    def _env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        for key in _STRIP_ENV:
+            env.pop(key, None)
+        if self.config_dir:
+            env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(self.config_dir)
+        return env
+
+    def _run_once(self, system: str, prompt: str, json_schema: dict | None) -> dict:
+        if not shutil.which(self.bin):
+            raise LLMAuthError(f"Claude Code CLI '{self.bin}' is not on PATH")
+        with tempfile.TemporaryDirectory(prefix="applypilot-claude-") as tmp:
+            system_file = None
+            if system:
+                system_file = os.path.join(tmp, "system.txt")
+                with open(system_file, "w", encoding="utf-8") as fh:
+                    fh.write(system)
+            proc = subprocess.run(
+                self._command(system_file, json_schema),
+                input=prompt, capture_output=True, text=True,
+                timeout=self.timeout, cwd=tmp, env=self._env(),
+            )
+        out = (proc.stdout or "").strip()
+        try:
+            return json.loads(out[out.find("{"):]) if "{" in out else {}
+        except json.JSONDecodeError:
+            return {"is_error": True, "result": (proc.stderr or out)[-500:] or f"exit {proc.returncode}",
+                    "_unparsed": True}
+
+    # -- public API -----------------------------------------------------------
+
+    def chat(
+        self,
+        messages: list[dict],
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        json_schema: dict | None = None,
+    ) -> str:
+        """Return the reply text; with json_schema, the structured output as a JSON string."""
+        system, prompt = self._split(messages)
+        last = ""
+        for attempt in range(self.retries + 1):
+            try:
+                env = self._run_once(system, prompt, json_schema)
+            except subprocess.TimeoutExpired:
+                last = f"timed out after {self.timeout:.0f}s"
+                env = None
+            if env is not None:
+                if not env:
+                    last = "no output from claude"
+                elif not env.get("is_error"):
+                    log.debug("claude-cli %s/%s: %sms, turns=%s", self.stage, self.model,
+                              env.get("duration_ms"), env.get("num_turns"))
+                    structured = env.get("structured_output")
+                    if structured is not None:
+                        return json.dumps(structured)
+                    return str(env.get("result") or "")
+                else:
+                    last = str(env.get("result") or env.get("subtype") or "unknown error")
+                    status = env.get("api_error_status")
+                    if status in (401, 403) or _AUTH_RE.search(last):
+                        raise LLMAuthError(f"Claude Code is not logged in: {last[:200]}")
+                    if _QUOTA_RE.search(last):
+                        raise LLMQuotaExhausted(f"Claude usage limit: {last[:200]}")
+                    transient = status in _TRANSIENT_STATUS or _TRANSIENT_RE.search(last) or env.get("_unparsed")
+                    if not transient:
+                        raise RuntimeError(f"claude-cli ({self.model}) error: {last[:300]}")
+                    if status == 429 and attempt == self.retries:
+                        raise LLMQuotaExhausted(f"Claude kept returning 429: {last[:200]}")
+            if attempt < self.retries:
+                wait = min(self.backoff * (2 ** attempt), 120)
+                log.warning("claude-cli %s (%s) failed: %s. Retry %d/%d in %ds.",
+                            self.stage, self.model, last[:120], attempt + 1, self.retries, wait)
+                time.sleep(wait)
+        raise RuntimeError(f"claude-cli ({self.model}) failed after {self.retries + 1} tries: {last[:300]}")
+
+    def ask(self, prompt: str, **kwargs) -> str:
+        return self.chat([{"role": "user", "content": prompt}], **kwargs)
+
+    def close(self) -> None:
+        pass
+
+
+def stage_backend(stage: str) -> tuple[str, str]:
+    """(backend, model) for a stage. backend is 'claude-cli' or 'api'."""
+    default_backend, default_model = STAGE_DEFAULTS.get(stage, ("api", ""))
+    backend = os.environ.get(f"LLM_BACKEND_{stage.upper()}", "").strip().lower() or default_backend
+    if backend not in ("api", "claude-cli"):
+        log.warning("Unknown LLM_BACKEND_%s=%r; using api.", stage.upper(), backend)
+        backend = "api"
+    model = os.environ.get(f"CLAUDE_MODEL_{stage.upper()}", "").strip() or default_model or "sonnet"
+    return backend, model
+
+
+def cli_stages() -> list[str]:
+    """Stages currently routed to the Claude Code CLI."""
+    return [s for s in STAGE_DEFAULTS if stage_backend(s)[0] == "claude-cli"]
+
+
+# ---------------------------------------------------------------------------
 # Singleton
 # ---------------------------------------------------------------------------
 
 _instance: LLMClient | None = None
+_stage_clients: dict[str, ClaudeCLIClient] = {}
 
 
-def get_client() -> LLMClient:
-    """Return (or create) the module-level LLMClient singleton."""
+def get_client(stage: str | None = None) -> LLMClient | ClaudeCLIClient:
+    """Return the client for a stage ('tailor', 'judge', 'cover'), or the shared HTTP client.
+
+    Stages routed to 'api' (and calls with no stage) share the HTTP singleton.
+    """
     global _instance
+    if stage:
+        backend, model = stage_backend(stage)
+        if backend == "claude-cli":
+            client = _stage_clients.get(stage)
+            if client is None or client.model != model:
+                log.info("LLM backend for %s: claude-cli  model: %s", stage, model)
+                client = _stage_clients[stage] = ClaudeCLIClient(model, stage)
+            return client
     if _instance is None:
         base_url, model, api_key = _detect_provider()
         log.info("LLM provider: %s  model: %s", base_url, model)

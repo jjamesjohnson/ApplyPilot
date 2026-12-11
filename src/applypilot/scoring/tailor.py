@@ -18,7 +18,7 @@ from pathlib import Path
 
 from applypilot.config import RESUME_PATH, TAILORED_DIR, load_profile
 from applypilot.database import get_connection, get_jobs_by_stage
-from applypilot.llm import get_client
+from applypilot.llm import LLMUnavailable, get_client
 from applypilot.scoring.validator import (
     BANNED_WORDS,
     FABRICATION_WATCHLIST,
@@ -182,6 +182,63 @@ The goal is to get interviews, not to be a perfect fact-checker. Allow up to 3 m
 - Only FAIL if there are MAJOR lies: completely invented projects, fake companies, fake degrees, wildly inflated numbers, or skills from a completely different domain.
 
 Be strict about major lies. Be lenient about minor stretches and learnable skills. Do not fail for style, tone, or restructuring."""
+
+
+# ── Structured-output schemas (local patch #44) ───────────────────────────
+# Passed to the Claude Code CLI as --json-schema so the reply is always valid
+# JSON in the shape assemble_resume_text expects. The HTTP backend ignores them.
+
+def _tailor_schema(profile: dict) -> dict:
+    """JSON Schema for the tailor reply; projects only when the profile has real ones (patch #40)."""
+    has_projects = bool(profile.get("resume_facts", {}).get("preserved_projects"))
+    section = {
+        "type": "object",
+        "properties": {
+            "header": {"type": "string"},
+            "bullets": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        },
+        "required": ["header", "bullets"],
+    }
+    props: dict = {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "skills": {"type": "object", "additionalProperties": {"type": "string"}},
+        "experience": {"type": "array", "items": section},
+        "education": {"type": "string"},
+    }
+    if has_projects:
+        project = {"type": "object", "properties": dict(section["properties"], subtitle={"type": "string"}),
+                   "required": ["header", "bullets"]}
+        props["projects"] = {"type": "array", "items": project}
+    return {"type": "object", "properties": props,
+            "required": ["title", "summary", "skills", "experience", "education"],
+            "additionalProperties": False}
+
+
+JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+        "issues": {"type": "string"},
+    },
+    "required": ["verdict", "issues"],
+}
+
+
+def _parse_judge(response: str) -> tuple[bool, str]:
+    """(passed, issues) from a structured {verdict, issues} reply or the VERDICT:/ISSUES: text format."""
+    try:
+        data = json.loads(response)
+    except (json.JSONDecodeError, TypeError):
+        data = None
+    if isinstance(data, dict) and "verdict" in data:
+        return str(data["verdict"]).strip().upper() == "PASS", str(data.get("issues") or "none").strip() or "none"
+    passed = "VERDICT: PASS" in response.upper()
+    issues = "none"
+    if "ISSUES:" in response.upper():
+        issues_idx = response.upper().index("ISSUES:")
+        issues = response[issues_idx + 7:].strip()
+    return passed, issues
 
 
 # ── JSON Extraction ───────────────────────────────────────────────────────
@@ -396,20 +453,16 @@ def judge_tailored_resume(
         )},
     ]
 
-    client = get_client()
-    response = client.chat(messages, max_tokens=512, temperature=0.1)
-
-    passed = "VERDICT: PASS" in response.upper()
-    issues = "none"
-    if "ISSUES:" in response.upper():
-        issues_idx = response.upper().index("ISSUES:")
-        issues = response[issues_idx + 7:].strip()
+    client = get_client("judge")  # local patch #44: judge runs on a different model than the tailor
+    response = client.chat(messages, max_tokens=512, temperature=0.1, json_schema=JUDGE_SCHEMA)
+    passed, issues = _parse_judge(response)
 
     return {
         "passed": passed,
         "verdict": "PASS" if passed else "FAIL",
         "issues": issues,
         "raw": response,
+        "model": getattr(client, "label", ""),
     }
 
 
@@ -453,8 +506,10 @@ def tailor_resume(
     }
     avoid_notes: list[str] = []
     tailored = ""
-    client = get_client()
+    client = get_client("tailor")  # local patch #44
+    report["model"] = getattr(client, "label", "")
     tailor_prompt_base = _build_tailor_prompt(profile)
+    schema = _tailor_schema(profile)
 
     for attempt in range(max_retries + 1):
         report["attempts"] = attempt + 1
@@ -471,7 +526,7 @@ def tailor_resume(
             {"role": "user", "content": f"ORIGINAL RESUME:\n{resume_text}\n\n---\n\nTARGET JOB:\n{job_text}\n\nReturn the JSON:"},
         ]
 
-        raw = client.chat(messages, max_tokens=2048, temperature=0.4)
+        raw = client.chat(messages, max_tokens=2048, temperature=0.4, json_schema=schema)
 
         # Parse JSON from response
         try:
@@ -563,6 +618,7 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
     results: list[dict] = []
     stats: dict[str, int] = {"approved": 0, "failed_validation": 0, "failed_judge": 0, "error": 0}
 
+    stopped = ""  # local patch #44: set when the LLM backend cannot serve requests
     from applypilot.review import still_wanted  # local patch #35: decisions can change mid-run
     for job in jobs:
         completed += 1
@@ -617,6 +673,11 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
                 "status": report["status"],
                 "attempts": report["attempts"],
             }
+        except LLMUnavailable as e:
+            # Not logged in / usage limit: stop without charging this or later jobs an attempt.
+            stopped = str(e)
+            log.error("Stopping tailoring at %d/%d: %s", completed, len(jobs), e)
+            break
         except Exception as e:
             result = {
                 "url": job["url"], "title": job["title"], "site": job["site"],
@@ -665,9 +726,12 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
         stats.get("error", 0),
     )
 
-    return {
+    summary = {
         "approved": stats.get("approved", 0),
         "failed": stats.get("failed_validation", 0) + stats.get("failed_judge", 0),
         "errors": stats.get("error", 0),
         "elapsed": elapsed,
     }
+    if stopped:
+        summary["stopped"] = stopped
+    return summary
