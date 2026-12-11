@@ -86,6 +86,8 @@ def _build_profile_summary(profile: dict) -> str:
     # EEO
     lines.append(f"Gender: {eeo.get('gender', 'Decline to self-identify')}")
     lines.append(f"Race: {eeo.get('race_ethnicity', 'Decline to self-identify')}")
+    if eeo.get('hispanic_latino'):  # local patch #43
+        lines.append(f"Hispanic/Latino: {eeo['hispanic_latino']}")
     lines.append(f"Veteran: {eeo.get('veteran_status', 'I am not a protected veteran')}")
     lines.append(f"Disability: {eeo.get('disability_status', 'I do not wish to answer')}")
 
@@ -182,7 +184,7 @@ Skills and tools -> be confident. This candidate is a {target_role} with {years}
 
 Open-ended questions ("Why do you want this role?", "Tell us about yourself", "What interests you?") -> Write 2-3 sentences. Be specific to THIS job. Reference something from the job description. Connect it to a real achievement from the resume. No generic fluff. No "I am passionate about..." -- sound like a real person.
 
-EEO/demographics -> "Decline to self-identify" or "Prefer not to say" for everything."""
+EEO/demographics (voluntary self-identification) -> use the Gender / Race / Veteran / Disability values in the APPLICANT PROFILE, picking the closest option the form offers (e.g. "Male", "White", "I am not a protected veteran"). A value of "Decline to self-identify", or a question the profile does not cover (sexual orientation, transgender identity, a separate "Hispanic or Latino?" question when the profile has no Hispanic/Latino value) -> "Decline to self-identify" / "Prefer not to say". Never infer demographics from the name or resume."""  # local patch #43
 
 
 def _build_hard_rules(profile: dict) -> str:
