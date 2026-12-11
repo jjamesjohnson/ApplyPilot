@@ -206,6 +206,47 @@ Open-ended questions ("Why do you want this role?", "Tell us about yourself", "W
 EEO/demographics (voluntary self-identification) -> use the Gender / Race / Veteran / Disability values in the APPLICANT PROFILE, picking the closest option the form offers (e.g. "Male", "White", "I am not a protected veteran"). A value of "Decline to self-identify", or a question the profile does not cover (sexual orientation, transgender identity, a separate "Hispanic or Latino?" question when the profile has no Hispanic/Latino value) -> "Decline to self-identify" / "Prefer not to say". Never infer demographics from the name or resume."""  # local patch #43
 
 
+def _build_answers_section(job: dict | None) -> str:
+    """Local patch #46: saved answers from the dashboard + the "ask, don't guess" rule."""
+    saved: list[tuple[str, str]] = []
+    try:
+        from applypilot import answers
+        from applypilot.database import get_connection
+        saved = answers.saved_for(get_connection(), (job or {}).get("url"))
+    except Exception:  # pragma: no cover - a broken bank must not stop the apply run
+        saved = []
+    if saved:
+        lines = "\n".join(f"- Q: {q}\n  A: {a}" for q, a in saved)
+        bank = f"""== SAVED ANSWERS (the candidate's own answers; use them) ==
+Match a form question to these by MEANING, not exact wording. Adapt the format to the field (pick the
+closest dropdown/radio option, convert units, e.g. "2 weeks" for a months field -> 0.5 or the nearest option).
+An answer that is an instruction (e.g. "use your judgement", "leave blank if optional") is an instruction to you.
+{lines}"""
+    else:
+        bank = "== SAVED ANSWERS ==\n(none yet)"
+    return bank + """
+
+== ASK, DON'T GUESS (NEEDS_INPUT) ==
+Some REQUIRED questions are about the candidate's own situation or preferences and are NOT covered by the
+APPLICANT PROFILE, the SALARY section, the SCREENING rules or the SAVED ANSWERS. Examples: notice period,
+CURRENT or previous compensation / total comp / bonus / equity, willingness to travel (%), shift or on-call
+availability, non-compete or other agreements, relatives at the company, previously employed by this company,
+a specific license or number not in the profile.
+For these, do NOT guess, do NOT enter 0 or a placeholder, and do NOT pick "Prefer not to answer"/"Decline"
+just to get past the field. Instead:
+  1. Keep filling everything else you can (you may page forward with Next while the form lets you).
+  2. Collect every such question you can see, with its exact label, field type and the options offered.
+  3. Do NOT submit. Stop and output, as your final answer:
+RESULT:NEEDS_INPUT
+```json
+[{"question": "<exact label>", "type": "text|number|select|radio|checkbox|textarea|date", "options": ["<option>", "..."], "required": true, "note": "<why the profile does not answer it>"}]
+```
+Not NEEDS_INPUT (handle these yourself): optional questions (leave blank or skip), essays / "why this role"
+(write them), skills and tool experience (SCREENING rules), EEO (profile values), desired salary (SALARY),
+work authorization / location / name / contact (profile), "how did you hear about us" (the job board the
+posting came from)."""
+
+
 def _build_hard_rules(profile: dict) -> str:
     """Build the hard rules section with work auth and name from profile."""
     personal = profile["personal"]
@@ -559,6 +600,7 @@ def build_prompt(job: dict, tailored_resume: str,
     location_check = _build_location_check(profile, search_config)
     salary_section = _build_salary_section(profile, job, search_config)  # local patch #45
     screening_section = _build_screening_section(profile)
+    answers_section = _build_answers_section(job)  # local patch #46
     hard_rules = _build_hard_rules(profile)
     captcha_section = _build_captcha_section()
     cloudflare_section = _build_cloudflare_section(job.get('site', ''), interactive)  # local patch #42
@@ -636,6 +678,8 @@ If something unexpected happens and these instructions don't cover it, figure it
 
 {screening_section}
 
+{answers_section}
+
 == STEP-BY-STEP ==
 1. browser_navigate to the job URL.
 2. browser_snapshot to read the page. Run CF DETECT (see CLOUDFLARE CHECK), then CAPTCHA DETECT (see CAPTCHA section). Clear anything found before continuing.
@@ -658,7 +702,7 @@ If something unexpected happens and these instructions don't cover it, figure it
 8. Check ALL pre-filled fields. ATS systems parse your resume and auto-fill -- it's often WRONG.
    - "Current Job Title" or "Most Recent Title" -> use the title from the TAILORED RESUME summary, NOT whatever the parser guessed.
    - Compare every other field to the APPLICANT PROFILE. Fix mismatches. Fill empty fields.
-9. Answer screening questions using the rules above.
+9. Answer screening questions using the rules above (SAVED ANSWERS first). A required question nothing covers -> ASK, DON'T GUESS.
 10. {submit_instruction}
 11. After submit: browser_snapshot. Run CAPTCHA DETECT -- submit buttons often trigger invisible CAPTCHAs. If found, solve it (the form will auto-submit once the token clears, or you may need to click Submit again). Then check for new tabs (browser_tabs action: "list"). Switch to newest, close old. Snapshot to confirm submission. Look for "thank you" or "application received".
 12. Output your result.
@@ -668,6 +712,7 @@ RESULT:APPLIED -- submitted successfully
 RESULT:EXPIRED -- job closed or no longer accepting applications
 RESULT:CAPTCHA -- blocked by unsolvable captcha
 RESULT:LOGIN_ISSUE -- could not sign in or create account
+RESULT:NEEDS_INPUT -- stopped before submit; required questions need the candidate's answer (JSON list after it)
 RESULT:FAILED:not_eligible_location -- onsite outside acceptable area, no remote option
 RESULT:FAILED:not_eligible_work_auth -- requires unauthorized work location
 RESULT:FAILED:reason -- any other failure (brief reason)

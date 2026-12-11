@@ -24,6 +24,7 @@ from rich.console import Console
 from rich.live import Live
 
 from applypilot import config
+from applypilot import answers as answers_mod  # local patch #46
 from applypilot.database import get_connection
 from applypilot.apply import chrome, dashboard, prompt as prompt_mod
 from applypilot.apply.chrome import (
@@ -482,6 +483,20 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         def _clean_reason(s: str) -> str:
             return re.sub(r'[*`"]+$', '', s).strip()
 
+        # local patch #46: required questions the profile/saved answers do not cover -> park the job
+        questions = answers_mod.parse_needs_input(output)
+        if questions is not None:
+            if questions:
+                conn = get_connection()
+                answers_mod.record_questions(conn, job["url"], questions)
+                add_event(f"[W{worker_id}] NEEDS INPUT ({elapsed}s): {len(questions)} question(s)")
+                update_state(worker_id, status="needs_input",
+                             last_action=f"NEEDS INPUT: {len(questions)} q ({elapsed}s)")
+                return f"needs_input:{len(questions)}", duration_ms
+            add_event(f"[W{worker_id}] NEEDS INPUT without readable questions ({elapsed}s)")
+            update_state(worker_id, status="failed", last_action="needs_input: no questions")
+            return "failed:needs_input_unparsed", duration_ms
+
         for result_status in ["APPLIED", "EXPIRED", "CAPTCHA", "LOGIN_ISSUE"]:
             if f"RESULT:{result_status}" in output:
                 add_event(f"[W{worker_id}] {result_status} ({elapsed}s): {job['title'][:30]}")
@@ -625,6 +640,11 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
                 release_lock(job["url"])
                 add_event(f"[W{worker_id}] Skipped: {job['title'][:30]}")
                 continue
+            elif result.startswith("needs_input:"):  # local patch #46
+                n_q = int(result.split(":", 1)[1] or 0)
+                answers_mod.park_job(get_connection(), job["url"], n_q, duration_ms=duration_ms)
+                failed += 1
+                update_state(worker_id, jobs_failed=failed, jobs_done=applied + failed)
             elif result == "applied":
                 mark_result(job["url"], "applied", duration_ms=duration_ms)
                 applied += 1
