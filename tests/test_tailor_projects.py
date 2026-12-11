@@ -1,6 +1,6 @@
 """Offline tests: no PROJECTS section unless the profile lists real projects (BUGS.md #40).
 
-    PYTHONPATH=$PWD .venv/bin/python -m pytest tests/test_tailor_projects.py -q
+    python -m pytest tests/test_tailor_projects.py -q
 """
 from __future__ import annotations
 

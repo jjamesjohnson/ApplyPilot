@@ -1,0 +1,100 @@
+# Local patches
+
+Changes this fork (`local` branch) carries on top of upstream ApplyPilot 0.3.0.
+Patches #1-#34 are one commit (`Local patches #1-#34 on ApplyPilot 0.3.0`); #35 onward are one commit each,
+with the patch number in the commit subject. Code changes are marked `local patch #N` in comments.
+
+Status: **FIXED** = bug fixed · **CHANGED** = behaviour changed on purpose · **WORKAROUND** = config only ·
+**OPEN** = known, not addressed · *(env)* = environment fix, no code change.
+
+## Discovery
+
+| # | Issue | Status |
+|---|---|---|
+| 1 | JobSpy stage crashes on import — `curl_cffi` missing | FIXED (env) |
+| 2 | Example config uses `boards:`, code reads `sites:` | WORKAROUND |
+| 3 | Example config `country:` key is ignored | OPEN (harmless for US) |
+| 4 | Default board list omits Glassdoor and Google | WORKAROUND |
+| 5 | Remote jobs dropped by location filter (~68% of remote results) | FIXED |
+| 6 | Google Jobs returns nothing | OPEN |
+| 7 | Glassdoor salary *estimates* stored as posted pay | FIXED |
+
+## Filtering / scoring
+
+| # | Issue | Status |
+|---|---|---|
+| 8 | Wage floor & title exclusions only applied after storage | FIXED |
+| 9 | `run tailor` skips title/wage rescreen | FIXED |
+| 10 | Scoring prompt measures skill overlap only, biased toward dev roles | FIXED |
+| 11 | Hardcoded `fit_score >= 7` ignores `--min-score` | OPEN (cosmetic) |
+
+## Discovery — Workday & location filter
+
+| # | Issue | Status |
+|---|---|---|
+| 12 | Workday jobs stored with blank location → location filter bypassed | FIXED |
+| 13 | Multi-location postings rejected if *any* location is foreign | FIXED |
+| 14 | Location matching is plain substring | WORKAROUND |
+| 15 | `exclude_titles` documented but never implemented | FIXED |
+| 16 | No salary extraction for Workday (or any description-only pay) | FIXED |
+
+## Auto-apply (`applypilot apply`)
+
+| # | Issue | Status |
+|---|---|---|
+| 17 | `--url` can never target a never-attempted job (NULL comparison) | FIXED |
+| 18 | `--url` on an untailored job fails silently | OPEN |
+| 19 | Missing tailored PDF crashes the worker with an opaque traceback | OPEN |
+| 20 | Launcher errors don't count as attempts → same job retried forever | OPEN |
+| 21 | Chrome profile copy crashes on macOS (TCC) | WORKAROUND |
+| 22 | Jobs can be left `in_progress` forever | OPEN |
+| 23 | `--mark-failed ""` silently runs a real apply | OPEN |
+| 24 | Gmail MCP always configured, fails when not set up | FIXED (see #41) |
+
+## Tailoring / misc
+
+| # | Issue | Status |
+|---|---|---|
+| 25 | Tailored file names collide for duplicate titles | OPEN |
+| 26 | `doctor` labels Anthropic's endpoint as "Local" | OPEN (cosmetic) |
+
+## Enrichment
+
+| # | Issue | Status |
+|---|---|---|
+| 27 | ZipRecruiter jobs never get a description (Cloudflare) | FIXED |
+| 28 | Bot-challenge pages are sent to the LLM | FIXED |
+
+## Scoring cost
+
+| # | Issue | Status |
+|---|---|---|
+| 29 | Every non-excluded title goes to the LLM (no positive title gate) | FIXED |
+| 30 | Scorer wrote results only after the whole loop | FIXED |
+| 31 | Clearance-required postings still cost an LLM call | FIXED |
+
+## Dashboard
+
+| # | Issue | Status |
+|---|---|---|
+| 32 | Rule-skipped jobs are invisible; "Scored by LLM" counts them | FIXED |
+
+## Approval
+
+| # | Issue | Status |
+|---|---|---|
+| 33 | No human approval between scoring and tailoring/applying | FIXED |
+| 34 | `apply --url` with an Indeed (or any query-string) URL targets the wrong job | FIXED |
+| 35 | Rejecting only worked at one point; no check of the tailored resume before apply | FIXED |
+| 36 | ZipRecruiter discovery always failed: "response status code 307" then "403 (blocked: use a proxy)" | FIXED |
+| 37 | Every discover ran every search against every board in one burst | CHANGED |
+| 38 | Reject reasons were a fixed dropdown and could not be added or changed later | CHANGED |
+| 39 | Tailored resumes put a skill list (and "Current"/"Previous") under every job, dropping the location | FIXED |
+| 40 | Tailored resumes always had a PROJECTS section, made from repeated job bullets | FIXED |
+| 41 | Agent could not read email verification codes (Gmail MCP never authorized) | FIXED |
+| 42 | Cloudflare challenge on ZipRecruiter during apply had to be solved by hand | CHANGED |
+| 43 | EEO questions always answered "Decline", ignoring profile.json | FIXED |
+| 44 | Tailoring on Haiku needed retries and made up skills | CHANGED |
+| 45 | Apply agent answered desired salary with the posted midpoint | CHANGED |
+| 46 | Apply agent guessed answers to one-off required questions (notice period "0", total comp "Prefer not to answer") | CHANGED |
+| 47 | Apply runs exited with SIGKILL (-9) mid-job when anything else imported the launcher; Cancel/skip stopped the whole run | FIXED |

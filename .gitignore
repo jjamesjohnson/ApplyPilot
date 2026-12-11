@@ -39,3 +39,12 @@ Thumbs.db
 
 # Claude Code
 .claude/
+
+# Local fork additions: ~/.applypilot data that must never land here if copied in by mistake
+*.db-shm
+*.db-wal
+/searches.yaml
+/BUGS.md
+/backups/
+/dashboard.html
+.pytest_cache/

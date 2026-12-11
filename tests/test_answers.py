@@ -1,6 +1,6 @@
 """Local patch #46: open questions from the apply agent and the saved-answer bank. Offline.
 
-    PYTHONPATH=$PWD .venv/bin/python -m pytest tests/test_answers.py -q
+    python -m pytest tests/test_answers.py -q
 """
 from __future__ import annotations
 

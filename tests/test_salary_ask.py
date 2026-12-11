@@ -1,6 +1,6 @@
 """Local patch #45: the apply agent's desired-salary answer. Offline.
 
-    PYTHONPATH=$PWD .venv/bin/python -m pytest tests/test_salary_ask.py -q
+    python -m pytest tests/test_salary_ask.py -q
 """
 from __future__ import annotations
 

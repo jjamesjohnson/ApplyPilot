@@ -2,7 +2,7 @@
 
 A fake `claude` script stands in for the real CLI; nothing reaches Anthropic.
 
-    PYTHONPATH=$PWD .venv/bin/python -m pytest tests/test_claude_cli_backend.py -q
+    python -m pytest tests/test_claude_cli_backend.py -q
 """
 from __future__ import annotations
 

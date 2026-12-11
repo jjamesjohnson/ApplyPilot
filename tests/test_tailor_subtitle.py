@@ -3,7 +3,7 @@
 The experience line under "Title at Company" must come from the base resume
 (Location | Dates), never from the LLM's keyword list.
 
-    PYTHONPATH=$PWD .venv/bin/python -m pytest tests/test_tailor_subtitle.py -q
+    python -m pytest tests/test_tailor_subtitle.py -q
 """
 from __future__ import annotations
 
