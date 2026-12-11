@@ -49,8 +49,16 @@ def _kill_process_tree(pid: int) -> None:
         else:
             # Unix: kill entire process group
             import os
+            # local patch #47: never SIGKILL our own process group. A child that shares the
+            # runner's group (or a stray PID from a port sweep) would take the runner down too.
+            if pid == os.getpid():
+                return
             try:
-                os.killpg(os.getpgid(pid), _signal.SIGKILL)
+                pgid = os.getpgid(pid)
+                if pgid == os.getpgrp():
+                    os.kill(pid, _signal.SIGKILL)
+                else:
+                    os.killpg(pgid, _signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 # Process already gone or owned by another user
                 try:
@@ -65,6 +73,10 @@ def _kill_on_port(port: int) -> None:
     """Kill any process listening on a specific port (zombie cleanup).
 
     Uses netstat on Windows, lsof on macOS/Linux.
+
+    local patch #47: only the LISTENING socket owner (Chrome) is matched. Plain
+    `lsof -ti :PORT` also lists CDP *clients* (the Playwright MCP of a running apply job),
+    and killing a client's process group stopped whatever run it belonged to.
     """
     try:
         if platform.system() == "Windows":
@@ -80,7 +92,7 @@ def _kill_on_port(port: int) -> None:
         else:
             # macOS / Linux
             result = subprocess.run(
-                ["lsof", "-ti", f":{port}"],
+                ["lsof", "-nP", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
                 capture_output=True, text=True, timeout=10,
             )
             for pid_str in result.stdout.strip().splitlines():

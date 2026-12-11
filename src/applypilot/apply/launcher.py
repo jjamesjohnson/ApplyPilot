@@ -54,10 +54,32 @@ _stop_event = threading.Event()
 _claude_procs: dict[int, subprocess.Popen] = {}
 _claude_lock = threading.Lock()
 
-# Register cleanup on exit
-atexit.register(cleanup_on_exit)
-if platform.system() != "Windows":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+# local patch #47: exit hooks are installed by main(), not at import. Registering them at import
+# meant ANY process that imported this module (pytest, the web server's mark_job, a quick
+# `python -c` check) swept the CDP port on exit and SIGKILLed a running apply job.
+_hooks_installed = False
+
+
+def _cleanup_on_exit() -> None:
+    """Atexit handler for an apply run: stop Claude sessions, then Chrome."""
+    with _claude_lock:
+        procs = list(_claude_procs.values())
+        _claude_procs.clear()
+    for cproc in procs:
+        if cproc.poll() is None:
+            _kill_process_tree(cproc.pid)
+    cleanup_on_exit()
+
+
+def _install_process_hooks() -> None:
+    """Register exit cleanup + SIGTERM handling. Called from main(); idempotent."""
+    global _hooks_installed
+    if _hooks_installed:
+        return
+    atexit.register(_cleanup_on_exit)
+    if platform.system() != "Windows" and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    _hooks_installed = True
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +419,9 @@ def run_job(job: dict, port: int, worker_id: int = 0,
             errors="replace",
             env=env,
             cwd=str(worker_dir),
+            # local patch #47: own process group, so killing this session's tree (skip, timeout,
+            # error) stops Claude + its Playwright MCP without also stopping this runner.
+            start_new_session=platform.system() != "Windows",
         )
         with _claude_lock:
             _claude_procs[worker_id] = proc
@@ -707,6 +732,7 @@ def main(limit: int = 1, target_url: str | None = None,
     global POLL_INTERVAL
     POLL_INTERVAL = poll_interval
     _stop_event.clear()
+    _install_process_hooks()  # local patch #47
 
     config.ensure_dirs()
     console = Console()
