@@ -72,7 +72,8 @@ def _make_mcp_config(cdp_port: int) -> dict:
                 "args": [
                     "@playwright/mcp@latest",
                     f"--cdp-endpoint=http://localhost:{cdp_port}",
-                    f"--viewport-size={config.DEFAULTS['viewport']}",
+                    # local patch #42: no --viewport-size; the page uses the real window size
+                    # (set in chrome.launch_chrome) so screen and viewport sizes agree.
                 ],
             },
             # local patch #41: stdlib IMAP/SMTP server (iCloud by default) replaces the Gmail MCP.
@@ -317,7 +318,8 @@ def reset_failed() -> int:
 # ---------------------------------------------------------------------------
 
 def run_job(job: dict, port: int, worker_id: int = 0,
-            model: str = "sonnet", dry_run: bool = False) -> tuple[str, int]:
+            model: str = "sonnet", dry_run: bool = False,
+            headless: bool = False) -> tuple[str, int]:
     """Spawn a Claude Code session for one job application.
 
     Returns:
@@ -337,6 +339,7 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         job=job,
         tailored_resume=resume_text,
         dry_run=dry_run,
+        interactive=not headless,  # local patch #42: a person can clear challenges in the window
     )
 
     # Write per-worker MCP config
@@ -614,7 +617,7 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
             chrome_proc = launch_chrome(worker_id, port=port, headless=headless)
 
             result, duration_ms = run_job(job, port=port, worker_id=worker_id,
-                                            model=model, dry_run=dry_run)
+                                            model=model, dry_run=dry_run, headless=headless)
 
             if result == "skipped":
                 release_lock(job["url"])

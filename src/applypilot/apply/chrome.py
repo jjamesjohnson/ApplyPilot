@@ -186,6 +186,15 @@ def _suppress_restore_nag(profile_dir: Path) -> None:
 # Chrome launch / kill
 # ---------------------------------------------------------------------------
 
+def _window_size() -> str:
+    """Chrome --window-size from config viewport ("1280x900"), plus room for the tab/address bar."""
+    try:
+        w, h = (int(v) for v in str(config.DEFAULTS.get("viewport", "1280x900")).lower().split("x"))
+    except ValueError:
+        w, h = 1280, 900
+    return f"{w},{h + 90}"
+
+
 def launch_chrome(worker_id: int, port: int | None = None,
                   headless: bool = False) -> subprocess.Popen:
     """Launch a Chrome instance with remote debugging for a worker.
@@ -218,7 +227,9 @@ def launch_chrome(worker_id: int, port: int | None = None,
         "--profile-directory=Default",
         "--no-first-run",
         "--no-default-browser-check",
-        "--window-size=1024,768",
+        # local patch #42: real window = page size (no Playwright viewport emulation, which mismatches
+        # screen/inner sizes and is a bot signal for Cloudflare).
+        f"--window-size={_window_size()}",
         "--disable-session-crashed-bubble",
         "--disable-features=InfiniteSessionRestore,PasswordManagerOnboarding",
         "--hide-crash-restore-bubble",
@@ -227,8 +238,8 @@ def launch_chrome(worker_id: int, port: int | None = None,
         "--disable-save-password-bubble",
         "--disable-popup-blocking",
         # Block dangerous permissions at browser level
-        "--use-fake-device-for-media-stream",
-        "--use-fake-ui-for-media-stream",
+        # local patch #42: no fake camera/mic devices (an automation tell); --deny-permission-prompts
+        # already refuses camera/microphone access.
         "--deny-permission-prompts",
         "--disable-notifications",
     ]

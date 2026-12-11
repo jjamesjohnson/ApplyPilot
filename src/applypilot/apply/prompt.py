@@ -414,12 +414,69 @@ If CapSolver genuinely failed (errorId > 0):
 1. Audio challenge: Look for "audio" or "accessibility" button -> click it for an easier challenge.
 2. Text/logic puzzles: Solve them yourself. Think step by step. Common tricks: "All but 9 die" = 9 left. "3 sisters and 4 brothers, how many siblings?" = 7.
 3. Simple text captchas ("What is 3+7?", "Type the word") -> solve them.
-4. All else fails -> Output RESULT:CAPTCHA."""
+4. All else fails -> if the CLOUDFLARE CHECK section allows a HUMAN HANDOFF, do that same handoff for this CAPTCHA (alert, wait up to ~2 minutes without touching the page). Otherwise output RESULT:CAPTCHA."""
+
+
+
+# local patch #42: Cloudflare challenge handling + human handoff when the Chrome window is visible.
+CF_DETECT_JS = """() => {
+  const t = (document.title || '').toLowerCase();
+  const btns = [...document.querySelectorAll('button, [role=button]')];
+  return {
+    title: document.title,
+    interstitial: /just a moment|attention required|verify you are human|performing security verification|checking your browser/.test(t)
+      || !!document.querySelector('#challenge-form, #challenge-stage, #cf-challenge-running, .cf-browser-verification'),
+    challenge_dialog: btns.some(b => /close challenge/i.test((b.getAttribute('aria-label') || '') + ' ' + b.textContent)),
+    cf_widget_visible: [...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]')].some(f => {
+      const r = f.getBoundingClientRect(); const cs = getComputedStyle(f);
+      return r.width > 100 && r.height > 40 && cs.visibility !== 'hidden' && cs.display !== 'none';
+    })
+  };
+}"""
+
+
+def _notify_command(site: str) -> str:
+    """macOS desktop notification so the person at the Mac knows to clear a challenge."""
+    import platform
+    if platform.system() != "Darwin":
+        return ""
+    safe = "".join(ch for ch in str(site) if ch.isalnum() or ch in " ._-")[:40] or "a job site"
+    return ("osascript -e 'display notification \"Challenge on " + safe + ": click it in the ApplyPilot "
+            "Chrome window\" with title \"ApplyPilot\" sound name \"Glass\"'")
+
+
+def _build_cloudflare_section(site: str, interactive: bool) -> str:
+    notify = _notify_command(site)
+    if interactive:
+        handoff = (
+            "4. HUMAN HANDOFF (the Chrome window is visible and a person is at this computer):\n"
+            + (f"   - Run this once with Bash to alert them:\n     {notify}\n" if notify else "")
+            + "   - Then browser_wait_for time: 15 and re-run CF DETECT. Repeat up to 8 times (about 2 minutes).\n"
+            "   - Do NOT click, close, reload or navigate while waiting -- the person is solving it.\n"
+            "   - Cleared -> browser_snapshot and continue where you were.\n"
+            "5. Still there after ~2 minutes -> RESULT:CAPTCHA.")
+    else:
+        handoff = "4. No one can help (headless run) -> RESULT:CAPTCHA."
+    return f"""== CLOUDFLARE CHECK ==
+Cloudflare sometimes shows a full-page "Just a moment" / "Verify you are human" page, or a dialog
+with a "Close challenge" button over the job page. CapSolver CANNOT clear these (its Turnstile task
+only works for a Turnstile box inside a form), so do not send them to CapSolver.
+CF DETECT -- browser_evaluate:
+{CF_DETECT_JS}
+If interstitial, challenge_dialog or cf_widget_visible is true (all false -> no challenge, carry on):
+1. NEVER click "Close challenge" and never reload the page -- that restarts or fails the check.
+2. browser_wait_for time: 10, then re-run CF DETECT. Most checks clear by themselves; the page
+   then reloads or the dialog disappears. Cleared -> continue.
+3. Still there and the snapshot shows a "Verify you are human" checkbox you can reach -> click it ONCE,
+   browser_wait_for time: 10, re-run CF DETECT.
+{handoff}
+Run CF DETECT after browser_navigate, after clicking Apply / Quick Apply / Sign in / Submit, and
+whenever a page seems stuck -- before CAPTCHA DETECT."""
 
 
 def build_prompt(job: dict, tailored_resume: str,
                  cover_letter: str | None = None,
-                 dry_run: bool = False) -> str:
+                 dry_run: bool = False, interactive: bool = False) -> str:
     """Build the full instruction prompt for the apply agent.
 
     Loads the user profile and search config internally. All personal data
@@ -483,6 +540,7 @@ def build_prompt(job: dict, tailored_resume: str,
     screening_section = _build_screening_section(profile)
     hard_rules = _build_hard_rules(profile)
     captcha_section = _build_captcha_section()
+    cloudflare_section = _build_cloudflare_section(job.get('site', ''), interactive)  # local patch #42
 
     # Cover letter fallback text
     city = personal.get("city", "the area")
@@ -559,7 +617,7 @@ If something unexpected happens and these instructions don't cover it, figure it
 
 == STEP-BY-STEP ==
 1. browser_navigate to the job URL.
-2. browser_snapshot to read the page. Then run CAPTCHA DETECT (see CAPTCHA section). If a CAPTCHA is found, solve it before continuing.
+2. browser_snapshot to read the page. Run CF DETECT (see CLOUDFLARE CHECK), then CAPTCHA DETECT (see CAPTCHA section). Clear anything found before continuing.
 3. LOCATION CHECK. Read the page for location info. If not eligible, output RESULT and stop.
 4. Find and click the Apply button. If email-only (page says "email resume to X"):
    - send_email with subject "Application for {job['title']} -- {display_name}", body = 2-3 sentence pitch + contact info, attach resume PDF: ["{pdf_path}"]
@@ -612,6 +670,8 @@ RESULT:FAILED:reason -- any other failure (brief reason)
 - Validation errors after submit? Take BOTH snapshot AND screenshot. Snapshot shows text errors, screenshot shows red-highlighted fields. Fix all, retry.
 - Honeypot fields (hidden, "leave blank"): skip them.
 - Format-sensitive fields: read the placeholder text, match it exactly.
+
+{cloudflare_section}
 
 {captcha_section}
 
