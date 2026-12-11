@@ -99,3 +99,4 @@ Status: **FIXED** = bug fixed · **CHANGED** = behaviour changed on purpose · *
 | 46 | Apply agent guessed answers to one-off required questions (notice period "0", total comp "Prefer not to answer") | CHANGED |
 | 47 | Apply runs exited with SIGKILL (-9) mid-job when anything else imported the launcher; Cancel/skip stopped the whole run | FIXED |
 | 48 | Dry runs were recorded as applied: the prompt told the agent to output `RESULT:APPLIED`, and the launcher matched `RESULT:APPLIED` anywhere in the output, even in "I'm not emitting RESULT:APPLIED". The job left *Approved to send* without being sent | FIXED |
+| 51 | Apply failed at once with "Credit balance is too low" when `ANTHROPIC_API_KEY` was out of credit, recorded `no_result_line` and used an attempt. Now it reruns the job on the Claude Code login; if that also fails, the job goes back to the queue (no attempt used) and the run stops. `APPLYPILOT_CLAUDE_AUTH=auto\|login\|api_key` | FIXED |

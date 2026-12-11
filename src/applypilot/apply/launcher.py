@@ -251,6 +251,13 @@ def record_dry_run(url: str, duration_ms: int | None = None) -> None:
     log_event(get_connection(), url, "dry_run_ok", stage="apply", reason=secs, source="apply")
 
 
+def _record_account_error(url: str, reason: str) -> None:
+    """local patch #51: log a run stopped by a Claude account problem (credit, key, login) without
+    changing the job's status or attempts, so the dashboard can say why nothing was tried."""
+    from applypilot.review import log_event
+    log_event(get_connection(), url, "account_error", stage="apply", reason=reason, source="apply")
+
+
 def release_lock(url: str) -> None:
     """Release the in_progress lock without changing status."""
     conn = get_connection()
@@ -345,6 +352,160 @@ def reset_failed() -> int:
     return cursor.rowcount
 
 
+
+# ---------------------------------------------------------------------------
+# Claude session + auth fallback (local patch #51)
+# ---------------------------------------------------------------------------
+
+# Set once the API key has failed with a credit/auth error in this run, so later jobs go
+# straight to the login instead of each spending a failed session first.
+_key_failed = threading.Event()
+
+_CREDIT_RE = re.compile(r"credit balance is too low", re.I)
+_KEY_AUTH_RE = re.compile(
+    r"invalid api key|invalid x-api-key|authentication_error|api key.{0,40}(?:disabled|revoked|expired)", re.I)
+_LOGIN_RE = re.compile(r"not logged in|please run /login|oauth token has expired", re.I)
+
+
+def _auth_setting() -> str:
+    """APPLYPILOT_CLAUDE_AUTH: auto (API key, then the login on credit/auth errors; default),
+    login (never use the key), api_key (never fall back)."""
+    raw = os.environ.get("APPLYPILOT_CLAUDE_AUTH", "auto").strip().lower()
+    return raw if raw in ("auto", "login", "api_key") else "auto"
+
+
+def _auth_mode(env: dict) -> str:
+    """'api_key' or 'login' for the next session."""
+    has_key = bool(env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN"))
+    setting = _auth_setting()
+    if not has_key or setting == "login":
+        return "login"
+    if setting == "auto" and _key_failed.is_set():
+        return "login"
+    return "api_key"
+
+
+def _login_env(env: dict) -> dict:
+    """The env without the variables that outrank the Claude Code login (the same list the
+    tailoring CLI backend strips, patch #44). CLAUDE_CLI_CONFIG_DIR picks a login profile."""
+    from applypilot.llm import _STRIP_ENV
+    out = {k: v for k, v in env.items() if k not in _STRIP_ENV}
+    cfg = os.environ.get("CLAUDE_CLI_CONFIG_DIR", "").strip()
+    if cfg:
+        out["CLAUDE_CONFIG_DIR"] = os.path.expanduser(cfg)
+    return out
+
+
+def account_error(output: str, stats: dict, tool_uses: int) -> str | None:
+    """'credit_balance_too_low' / 'api_key_rejected' / 'not_logged_in' when the session ended on an
+    account problem before doing any work, else None. A session that used tools did real work, and
+    the same words in its text would be about the job page, not the account."""
+    if tool_uses:
+        return None
+    text = output or ""
+    if not (stats.get("is_error") or len(text) < 500):
+        return None
+    if _CREDIT_RE.search(text):
+        return "credit_balance_too_low"
+    if _KEY_AUTH_RE.search(text):
+        return "api_key_rejected"
+    if _LOGIN_RE.search(text):
+        return "not_logged_in"
+    return None
+
+
+def _run_session(cmd: list[str], env: dict, agent_prompt: str, worker_id: int,
+                 worker_dir: Path, worker_log: Path, log_header: str
+                 ) -> tuple[int | None, list[str], dict, int]:
+    """Run one `claude -p` session to the end. Returns (returncode, text_parts, stats, tool_uses)."""
+    stats: dict = {}
+    text_parts: list[str] = []
+    tool_uses = 0
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=str(worker_dir),
+        # local patch #47: own process group, so killing this session's tree (skip, timeout,
+        # error) stops Claude + its Playwright MCP without also stopping this runner.
+        start_new_session=platform.system() != "Windows",
+    )
+    try:
+        with _claude_lock:
+            _claude_procs[worker_id] = proc
+
+        proc.stdin.write(agent_prompt)
+        proc.stdin.close()
+
+        with open(worker_log, "a", encoding="utf-8") as lf:
+            lf.write(log_header)
+
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                    msg_type = msg.get("type")
+                    if msg_type == "assistant":
+                        for block in msg.get("message", {}).get("content", []):
+                            bt = block.get("type")
+                            if bt == "text":
+                                text_parts.append(block["text"])
+                                lf.write(block["text"] + "\n")
+                            elif bt == "tool_use":
+                                name = (
+                                    block.get("name", "")
+                                    .replace("mcp__playwright__", "")
+                                    .replace("mcp__email__", "email:")
+                                )
+                                inp = block.get("input", {})
+                                if "url" in inp:
+                                    desc = f"{name} {inp['url'][:60]}"
+                                elif "ref" in inp:
+                                    desc = f"{name} {inp.get('element', inp.get('text', ''))}"[:50]
+                                elif "fields" in inp:
+                                    desc = f"{name} ({len(inp['fields'])} fields)"
+                                elif "paths" in inp:
+                                    desc = f"{name} upload"
+                                else:
+                                    desc = name
+
+                                lf.write(f"  >> {desc}\n")
+                                tool_uses += 1
+                                ws = get_state(worker_id)
+                                cur_actions = ws.actions if ws else 0
+                                update_state(worker_id,
+                                             actions=cur_actions + 1,
+                                             last_action=desc[:35])
+                    elif msg_type == "result":
+                        stats = {
+                            "input_tokens": msg.get("usage", {}).get("input_tokens", 0),
+                            "output_tokens": msg.get("usage", {}).get("output_tokens", 0),
+                            "cache_read": msg.get("usage", {}).get("cache_read_input_tokens", 0),
+                            "cache_create": msg.get("usage", {}).get("cache_creation_input_tokens", 0),
+                            "cost_usd": msg.get("total_cost_usd", 0),
+                            "turns": msg.get("num_turns", 0),
+                            "is_error": bool(msg.get("is_error")),
+                        }
+                        text_parts.append(msg.get("result", ""))
+                except json.JSONDecodeError:
+                    text_parts.append(line)
+                    lf.write(line + "\n")
+
+        proc.wait(timeout=300)
+        return proc.returncode, text_parts, stats, tool_uses
+    finally:
+        with _claude_lock:
+            _claude_procs.pop(worker_id, None)
+        if proc.poll() is None:
+            _kill_process_tree(proc.pid)
+
 # ---------------------------------------------------------------------------
 # Per-job execution
 # ---------------------------------------------------------------------------
@@ -413,90 +574,28 @@ def run_job(job: dict, port: int, worker_id: int = 0,
 
     start = time.time()
     stats: dict = {}
-    proc = None
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            cwd=str(worker_dir),
-            # local patch #47: own process group, so killing this session's tree (skip, timeout,
-            # error) stops Claude + its Playwright MCP without also stopping this runner.
-            start_new_session=platform.system() != "Windows",
-        )
-        with _claude_lock:
-            _claude_procs[worker_id] = proc
+        # local patch #51: run on the API key first; if the key is out of credit or rejected,
+        # rerun the same job on the Claude Code login (claude.ai subscription).
+        while True:
+            use_login = _auth_mode(env) == "login"
+            sess_env = _login_env(env) if use_login else env
+            returncode, text_parts, stats, tool_uses = _run_session(
+                cmd, sess_env, agent_prompt, worker_id, worker_dir, worker_log,
+                log_header + ("(auth: claude.ai login)\n" if use_login else ""),
+            )
+            if returncode and returncode < 0:
+                return "skipped", int((time.time() - start) * 1000)
 
-        proc.stdin.write(agent_prompt)
-        proc.stdin.close()
-
-        text_parts: list[str] = []
-        with open(worker_log, "a", encoding="utf-8") as lf:
-            lf.write(log_header)
-
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                    msg_type = msg.get("type")
-                    if msg_type == "assistant":
-                        for block in msg.get("message", {}).get("content", []):
-                            bt = block.get("type")
-                            if bt == "text":
-                                text_parts.append(block["text"])
-                                lf.write(block["text"] + "\n")
-                            elif bt == "tool_use":
-                                name = (
-                                    block.get("name", "")
-                                    .replace("mcp__playwright__", "")
-                                    .replace("mcp__email__", "email:")
-                                )
-                                inp = block.get("input", {})
-                                if "url" in inp:
-                                    desc = f"{name} {inp['url'][:60]}"
-                                elif "ref" in inp:
-                                    desc = f"{name} {inp.get('element', inp.get('text', ''))}"[:50]
-                                elif "fields" in inp:
-                                    desc = f"{name} ({len(inp['fields'])} fields)"
-                                elif "paths" in inp:
-                                    desc = f"{name} upload"
-                                else:
-                                    desc = name
-
-                                lf.write(f"  >> {desc}\n")
-                                ws = get_state(worker_id)
-                                cur_actions = ws.actions if ws else 0
-                                update_state(worker_id,
-                                             actions=cur_actions + 1,
-                                             last_action=desc[:35])
-                    elif msg_type == "result":
-                        stats = {
-                            "input_tokens": msg.get("usage", {}).get("input_tokens", 0),
-                            "output_tokens": msg.get("usage", {}).get("output_tokens", 0),
-                            "cache_read": msg.get("usage", {}).get("cache_read_input_tokens", 0),
-                            "cache_create": msg.get("usage", {}).get("cache_creation_input_tokens", 0),
-                            "cost_usd": msg.get("total_cost_usd", 0),
-                            "turns": msg.get("num_turns", 0),
-                        }
-                        text_parts.append(msg.get("result", ""))
-                except json.JSONDecodeError:
-                    text_parts.append(line)
-                    lf.write(line + "\n")
-
-        proc.wait(timeout=300)
-        returncode = proc.returncode
-        proc = None
-
-        if returncode and returncode < 0:
-            return "skipped", int((time.time() - start) * 1000)
+            acct = account_error("\n".join(text_parts), stats, tool_uses)
+            if acct and not use_login and _auth_setting() == "auto":
+                _key_failed.set()
+                add_event(f"[W{worker_id}] API key: {acct.replace('_', ' ')} -> using claude.ai login")
+                update_state(worker_id, last_action="retrying on claude.ai login", actions=0)
+                logger.warning("ANTHROPIC_API_KEY failed (%s); falling back to the Claude Code login", acct)
+                continue
+            break
 
         output = "\n".join(text_parts)
         elapsed = int(time.time() - start)
@@ -514,6 +613,13 @@ def run_job(job: dict, port: int, worker_id: int = 0,
 
         def _clean_reason(s: str) -> str:
             return re.sub(r'[*`"]+$', '', s).strip()
+
+        acct = account_error(output, stats, tool_uses)  # local patch #51
+        if acct:
+            which = "claude.ai login" if use_login else "API key"
+            add_event(f"[W{worker_id}] CLAUDE ACCOUNT ({which}): {acct.replace('_', ' ')}")
+            update_state(worker_id, status="failed", last_action=f"account: {acct[:25]}")
+            return f"account_error:{acct}", duration_ms
 
         code, detail = parse_result(output)  # local patch #48
 
@@ -576,11 +682,6 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         add_event(f"[W{worker_id}] ERROR: {str(e)[:40]}")
         update_state(worker_id, status="failed", last_action=f"ERROR: {str(e)[:25]}")
         return f"failed:{str(e)[:100]}", duration_ms
-    finally:
-        with _claude_lock:
-            _claude_procs.pop(worker_id, None)
-        if proc is not None and proc.poll() is None:
-            _kill_process_tree(proc.pid)
 
 
 # local patch #48: the result is the LAST line that starts with RESULT:<CODE> (markdown bullets/bold allowed).
@@ -691,6 +792,15 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
                 release_lock(job["url"])
                 add_event(f"[W{worker_id}] Skipped: {job['title'][:30]}")
                 continue
+            elif result.startswith("account_error:"):  # local patch #51
+                # Not the job's fault: put it back without using an attempt, and stop the run,
+                # since every other job would hit the same account problem.
+                release_lock(job["url"])
+                _record_account_error(job["url"], result.split(":", 1)[1])
+                add_event(f"[W{worker_id}] Stopping: Claude account problem, job put back in the queue")
+                update_state(worker_id, status="done", last_action=result[:35])
+                _stop_event.set()
+                break
             elif result.startswith("needs_input:"):  # local patch #46
                 n_q = int(result.split(":", 1)[1] or 0)
                 answers_mod.park_job(get_connection(), job["url"], n_q, duration_ms=duration_ms)

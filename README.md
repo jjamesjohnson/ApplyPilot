@@ -148,6 +148,8 @@ Claude Code launches a Chrome instance, navigates to each application page, dete
 
 The Playwright MCP server is configured automatically at runtime per worker. No manual MCP setup needed.
 
+**Claude auth (local patch #51):** each apply session runs on `ANTHROPIC_API_KEY` when it is set. If the key is out of credit or rejected, the launcher reruns that job on the Claude Code login (claude.ai subscription, or the profile in `CLAUDE_CLI_CONFIG_DIR`), and the rest of the run stays on the login. If the login also fails, the run stops and the job goes back in the queue without using an attempt. Set `APPLYPILOT_CLAUDE_AUTH=login` to always use the login, or `api_key` to never fall back.
+
 ```bash
 # Utility modes (no Chrome/Claude needed)
 applypilot apply --mark-applied URL    # manually mark a job as applied

@@ -155,8 +155,9 @@ def test_import_registers_no_exit_hooks():
 
 
 def test_claude_session_has_its_own_process_group():
-    src = inspect.getsource(launcher.run_job)
+    src = inspect.getsource(launcher._run_session)  # patch #51 moved the Popen out of run_job
     assert "start_new_session=" in src
+    assert "_run_session(" in inspect.getsource(launcher.run_job)
     assert "_install_process_hooks()" in inspect.getsource(launcher.main)
 
 
