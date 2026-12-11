@@ -202,6 +202,39 @@ def load_floor(search_cfg: dict | None = None) -> int:
         return 0
 
 
+# ── Salary ask (local patch #45) ─────────────────────────────────────────
+# What the apply agent enters for desired / expected salary. Posted range ->
+# halfway between the wage cut-off and the top of the range; no posted pay ->
+# cut-off + salary_ask_bump (searches.yaml, editable in the web console).
+
+DEFAULT_ASK_BUMP = 10_000
+
+
+def load_ask_bump(search_cfg: dict | None = None) -> int:
+    """searches.yaml `salary_ask_bump` (annual USD added to the cut-off when no pay is posted)."""
+    if search_cfg is None:
+        from applypilot import config
+        search_cfg = config.load_search_config() or {}
+    raw = search_cfg.get("salary_ask_bump")
+    if raw is None or raw == "":
+        return DEFAULT_ASK_BUMP
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        log.warning("salary_ask_bump in searches.yaml is not a number; using %d", DEFAULT_ASK_BUMP)
+        return DEFAULT_ASK_BUMP
+
+
+def salary_ask(cutoff: int, bump: int, posted_max: int | None) -> int:
+    """Annual USD answer for desired salary, rounded to the nearest $1,000, never below the cut-off."""
+    cutoff = max(0, int(cutoff or 0))
+    if posted_max and int(posted_max) > 0:
+        ask = (cutoff + int(posted_max)) / 2
+    else:
+        ask = cutoff + max(0, int(bump or 0))
+    return max(cutoff, int(ask / 1000.0 + 0.5) * 1000)  # half-up (round() is half-to-even)
+
+
 _JOBSPY_MULT = {"yearly": 1, "monthly": 12, "weekly": 52, "daily": 260, "hourly": 2080}
 
 

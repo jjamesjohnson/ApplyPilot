@@ -63,7 +63,8 @@ def _build_profile_summary(profile: dict) -> str:
 
     # Compensation
     currency = comp.get("salary_currency", "USD")
-    lines.append(f"Salary Expectation: ${comp['salary_expectation']} {currency}")
+    # local patch #45: the per-job answer lives in the SALARY section; don't show a competing number here.
+    lines.append(f"Salary Expectation: see the SALARY section ({currency})")
 
     # Experience
     if exp.get("years_of_experience_total"):
@@ -122,46 +123,64 @@ Read the job page. Determine the work arrangement. Then decide:
 Do NOT fill out forms for jobs that are clearly onsite in a non-acceptable location. Check EARLY, save time."""
 
 
-def _build_salary_section(profile: dict) -> str:
-    """Build the salary negotiation instructions.
+def _salary_numbers(profile: dict, job: dict | None, search_config: dict | None) -> dict:
+    """Local patch #45: the exact salary answers for this job, computed in code.
 
-    Adapts floor, range, and currency from the profile's compensation section.
+    Cut-off = searches.yaml min_salary (the wage floor); when that is 0/off, the
+    profile's salary_expectation. Posted range -> halfway between the cut-off and
+    the top of the range; no posted pay -> cut-off + salary_ask_bump.
     """
-    comp = profile["compensation"]
-    currency = comp.get("salary_currency", "USD")
-    floor = comp["salary_expectation"]
-    range_min = comp.get("salary_range_min", floor)
-    range_max = comp.get("salary_range_max", str(int(floor) + 20000) if floor.isdigit() else floor)
-    conversion_note = comp.get("currency_conversion_note", "")
+    from applypilot.salary import load_ask_bump, load_floor, salary_ask
 
-    # Compute example hourly rates at 3 salary levels
-    try:
-        floor_int = int(floor)
-        examples = [
-            (f"${floor_int // 1000}K", floor_int // 2080),
-            (f"${(floor_int + 25000) // 1000}K", (floor_int + 25000) // 2080),
-            (f"${(floor_int + 55000) // 1000}K", (floor_int + 55000) // 2080),
-        ]
-        hourly_line = ", ".join(f"{sal} = ${hr}/hr" for sal, hr in examples)
-    except (ValueError, TypeError):
-        hourly_line = "Divide annual salary by 2080"
+    comp = profile.get("compensation", {})
+    cfg = search_config or {}
+    cutoff = load_floor(cfg)
+    if cutoff <= 0:
+        try:
+            cutoff = int(str(comp.get("salary_expectation", "0")).replace(",", "") or 0)
+        except ValueError:
+            cutoff = 0
+    bump = load_ask_bump(cfg)
+    job = job or {}
+    posted_max = job.get("salary_max") or None
+    posted_min = job.get("salary_min") or None
+    ask = salary_ask(cutoff, bump, posted_max)
+    range_hi = max(ask, int(posted_max)) if posted_max else ask + bump
+    return {"cutoff": cutoff, "bump": bump, "ask": ask, "range_hi": range_hi,
+            "posted_min": posted_min, "posted_max": posted_max,
+            "currency": comp.get("salary_currency", "USD"),
+            "conversion_note": comp.get("currency_conversion_note", "")}
 
-    # Currency conversion guidance
-    if conversion_note:
-        convert_line = f"Posting is in a different currency? -> {conversion_note}"
+
+def _build_salary_section(profile: dict, job: dict | None = None,
+                          search_config: dict | None = None) -> str:
+    """Build the salary instructions with exact numbers for this job (local patch #45)."""
+    n = _salary_numbers(profile, job, search_config)
+    cur, cutoff, ask, hi = n["currency"], n["cutoff"], n["ask"], n["range_hi"]
+    if n["posted_max"]:
+        lo = f"${int(n['posted_min']):,}-" if n["posted_min"] else "up to "
+        posted = (f"The job record shows posted pay of {lo}${int(n['posted_max']):,}/yr (annualised), so the answer is "
+                  f"halfway between the ${cutoff:,} cut-off and the ${int(n['posted_max']):,} top of that range.")
+        page_rule = ("The application page shows a DIFFERENT pay range than the job record? -> Answer halfway "
+                     f"between ${cutoff:,} and the TOP of the page's range (annualised), rounded to the nearest "
+                     f"$1,000, never below ${cutoff:,}.")
     else:
-        convert_line = "Posting is in a different currency? -> Target midpoint of their range. Convert if needed."
+        posted = (f"The job record shows no posted pay, so the answer is the ${cutoff:,} cut-off plus "
+                  f"${n['bump']:,}.")
+        page_rule = ("The application page or posting DOES show a pay range? -> Answer halfway between "
+                     f"${cutoff:,} and the TOP of that range (annualised), rounded to the nearest $1,000, never "
+                     f"below ${cutoff:,}. Otherwise use ${ask:,}.")
+    convert = n["conversion_note"] or "The form needs a different currency? -> Convert the USD answer."
+    return f"""== SALARY (use these numbers; do not pick a different method) ==
+Wage cut-off: ${cutoff:,} {cur}/yr. Never answer below it.
+{posted}
 
-    return f"""== SALARY (think, don't just copy) ==
-${floor} {currency} is the FLOOR. Never go below it. But don't always use it either.
-
-Decision tree:
-1. Job posting shows a range (e.g. "$120K-$160K")? -> Answer with the MIDPOINT ($140K).
-2. Title says Senior, Staff, Lead, Principal, Architect, or level II/III/IV? -> Minimum $110K {currency}. Use midpoint of posted range if higher.
-3. {convert_line}
-4. No salary info anywhere? -> Use ${floor} {currency}.
-5. Asked for a range? -> Give posted midpoint minus 10% to midpoint plus 10%. No posted range? -> "${range_min}-${range_max} {currency}".
-6. Hourly rate? -> Divide your annual answer by 2080. ({hourly_line})"""
+1. Desired / expected / target salary (one number) -> {ask} ({cur} per year). Type digits only unless the field shows a format.
+2. {page_rule}
+3. Asked for a range -> "{ask}-{hi}" {cur}.
+4. Hourly -> {ask / 2080:.2f} per hour. Monthly -> {round(ask / 12)} per month.
+5. {convert}
+6. Ignore any "posted midpoint" or "range midpoint" habit: the rule above replaces it, including for OTE ranges."""
 
 
 def _build_screening_section(profile: dict) -> str:
@@ -538,7 +557,7 @@ def build_prompt(job: dict, tailored_resume: str,
     # --- Build all prompt sections ---
     profile_summary = _build_profile_summary(profile)
     location_check = _build_location_check(profile, search_config)
-    salary_section = _build_salary_section(profile)
+    salary_section = _build_salary_section(profile, job, search_config)  # local patch #45
     screening_section = _build_screening_section(profile)
     hard_rules = _build_hard_rules(profile)
     captcha_section = _build_captcha_section()

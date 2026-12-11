@@ -117,7 +117,8 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
             # string, so any indeed.com/viewjob?jk=... URL matched the FIRST Indeed job.
             sel = """
                 SELECT url, title, site, application_url, tailored_resume_path,
-                       fit_score, location, full_description, cover_letter_path
+                       fit_score, location, full_description, cover_letter_path,
+                       salary_min, salary_max, salary_period
                 FROM jobs
                 WHERE {match}
                   AND tailored_resume_path IS NOT NULL
@@ -150,7 +151,8 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                 params.extend(blocked_patterns)
             row = conn.execute(f"""
                 SELECT url, title, site, application_url, tailored_resume_path,
-                       fit_score, location, full_description, cover_letter_path
+                       fit_score, location, full_description, cover_letter_path,
+                       salary_min, salary_max, salary_period
                 FROM jobs
                 WHERE tailored_resume_path IS NOT NULL
                   AND (apply_status IS NULL OR apply_status = 'failed')
