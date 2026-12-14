@@ -108,6 +108,9 @@ def test_send_gate_blocks_apply(ap):
     u = _one(conn, "tailored_resume_path IS NOT NULL AND applied_at IS NULL "
                    "AND COALESCE(apply_status,'') != 'in_progress'")
     rv.decide(conn, u, "approve")
+    # The data folder may already have this job send-approved (on 2026-12-14 every unapplied tailored
+    # job was), so clear it on this copy: the test is about the gate, not the live data.
+    rv.decide(conn, u, "send_clear")
     assert launcher.acquire_job(target_url=u) is None     # not send-approved yet
     with pytest.raises(ValueError):
         rv.decide(conn, _reject_other(rv, conn, u), "send_approve")
