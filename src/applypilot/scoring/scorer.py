@@ -173,6 +173,11 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
     n_cl_requeued = clearance_filter.requeue(conn, clearance_on)
     if n_cl_requeued:
         log.info("skip_required_clearance: %d job(s) re-queued", n_cl_requeued)
+    # Local patch #58: hold sales / director / VP / manager / PM titles back from scoring (no LLM call)
+    from applypilot import score_gate
+    gate = score_gate.sweep(conn)
+    if gate["held"]:
+        log.info("score gate: %d job(s) held back from scoring", gate["held"])
     # Local patch: fill salary fields for any jobs missing them (all discovery sources)
     from applypilot.salary import backfill as _salary_backfill
     n_sal = _salary_backfill(conn)

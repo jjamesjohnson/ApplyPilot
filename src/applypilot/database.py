@@ -193,6 +193,8 @@ _ALL_COLUMNS: dict[str, str] = {
     "reject_reason": "TEXT",
     "send_status": "TEXT",
     "send_reviewed_at": "TEXT",
+    # Local patch #58: role gate before scoring (NULL | group name | 'released')
+    "score_hold": "TEXT",
 }
 
 
@@ -425,6 +427,10 @@ def get_jobs_by_stage(conn: sqlite3.Connection | None = None,
     elif stage in ("pending_detail", "pending_score"):
         from applypilot.review import excluded_sql
         where += excluded_sql()
+        if stage == "pending_score":  # local patch #58: role gate holds sales/director/VP/manager/PM titles
+            from applypilot import score_gate
+            score_gate.ensure_column(conn)
+            where += score_gate.sql_not_held()
 
     if "?" in where and min_score is not None:
         params.append(min_score)
