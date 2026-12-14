@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rich.console import Console
@@ -256,6 +256,36 @@ def _record_account_error(url: str, reason: str) -> None:
     changing the job's status or attempts, so the dashboard can say why nothing was tried."""
     from applypilot.review import log_event
     log_event(get_connection(), url, "account_error", stage="apply", reason=reason, source="apply")
+
+
+STALE_LOCK_MINUTES_DEFAULT = 120
+
+
+def release_stale_locks(max_age_minutes: float | None = None) -> list[str]:
+    """Local patch #53: give back jobs left 'in_progress' by a run that ended without unlocking.
+
+    A run that is stopped hard (SIGKILL, a crash, the machine sleeping or shutting down) never
+    reaches its release_lock / mark_result, so the job stays 'in_progress' and every later run --
+    including apply --url -- skips it for good. A claim older than any real job (default 2 hours,
+    APPLYPILOT_STALE_LOCK_MINUTES) cannot belong to a live session, so release it. No attempt is
+    counted: the session never finished. Returns the released URLs.
+    """
+    if max_age_minutes is None:
+        try:
+            max_age_minutes = float(os.environ.get("APPLYPILOT_STALE_LOCK_MINUTES", STALE_LOCK_MINUTES_DEFAULT))
+        except ValueError:
+            max_age_minutes = STALE_LOCK_MINUTES_DEFAULT
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)).isoformat()
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT url, title FROM jobs WHERE apply_status = 'in_progress' "
+        "AND (last_attempted_at IS NULL OR last_attempted_at < ?)", (cutoff,)).fetchall()
+    for r in rows:
+        conn.execute("UPDATE jobs SET apply_status = NULL, agent_id = NULL "
+                     "WHERE url = ? AND apply_status = 'in_progress'", (r[0],))
+        logger.info("Released stale in_progress lock: %s (%s)", r[1], r[0][:80])
+    conn.commit()
+    return [r[0] for r in rows]
 
 
 def release_lock(url: str) -> None:
@@ -880,6 +910,12 @@ def main(limit: int = 1, target_url: str | None = None,
 
     config.ensure_dirs()
     console = Console()
+
+    # local patch #53: jobs a hard-stopped run left 'in_progress' go back to the queue.
+    released = release_stale_locks()
+    if released:
+        console.print(f"[yellow]Released {len(released)} job(s) left in progress by an earlier run "
+                      "that was stopped.[/yellow]")
 
     if continuous:
         effective_limit = 0

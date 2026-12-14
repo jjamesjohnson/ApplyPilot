@@ -47,7 +47,7 @@ Status: **FIXED** = bug fixed · **CHANGED** = behaviour changed on purpose · *
 | 19 | Missing tailored PDF crashes the worker with an opaque traceback | OPEN |
 | 20 | Launcher errors don't count as attempts → same job retried forever | OPEN |
 | 21 | Chrome profile copy crashes on macOS (TCC) | WORKAROUND |
-| 22 | Jobs can be left `in_progress` forever | OPEN |
+| 22 | Jobs can be left `in_progress` forever | FIXED (see #53) |
 | 23 | `--mark-failed ""` silently runs a real apply | OPEN |
 | 24 | Gmail MCP always configured, fails when not set up | FIXED (see #41) |
 
@@ -101,3 +101,4 @@ Status: **FIXED** = bug fixed · **CHANGED** = behaviour changed on purpose · *
 | 48 | Dry runs were recorded as applied: the prompt told the agent to output `RESULT:APPLIED`, and the launcher matched `RESULT:APPLIED` anywhere in the output, even in "I'm not emitting RESULT:APPLIED". The job left *Approved to send* without being sent | FIXED |
 | 51 | Apply failed at once with "Credit balance is too low" when `ANTHROPIC_API_KEY` was out of credit, recorded `no_result_line` and used an attempt. Now it reruns the job on the Claude Code login; if that also fails, the job goes back to the queue (no attempt used) and the run stops. `APPLYPILOT_CLAUDE_AUTH=auto\|login\|api_key` | FIXED |
 | 52 | Apply runs had avoidable friction: apply refused to start without an HTTP LLM key (GEMINI/OPENAI/LLM_URL) though it only uses the Claude Code CLI + Chrome; the resume PDF was staged outside the agent's working directory, so every upload failed once and the agent copied the file with Bash; the prompt called the job board ("indeed") the company, so the agent reported a "company mismatch" | FIXED |
+| 53 | A run stopped hard mid-job (SIGKILL, crash, sleep) left its job `in_progress`, and every later run, `--url` included, skipped it for good (5 jobs stuck since 2026-12-11). Each apply run now first releases claims older than 2 hours (`APPLYPILOT_STALE_LOCK_MINUTES`), without counting an attempt | FIXED |
