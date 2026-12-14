@@ -186,8 +186,9 @@ def apply(
 
     # --- Full apply mode ---
 
-    # Check 1: Tier 3 required (Claude Code CLI + Chrome)
-    check_tier(3, "auto-apply")
+    # Check 1: Claude Code CLI + Chrome. local patch #52: apply never calls the HTTP LLM, so a
+    # missing GEMINI/OPENAI/LLM_URL key does not block it.
+    check_tier(3, "auto-apply", needs_llm=False)
 
     # Check 2: Profile exists
     if not _profile_path.exists():

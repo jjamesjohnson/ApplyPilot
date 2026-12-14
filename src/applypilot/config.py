@@ -223,22 +223,32 @@ def get_tier() -> int:
     return 2
 
 
-def check_tier(required: int, feature: str) -> None:
+def check_tier(required: int, feature: str, needs_llm: bool = True) -> None:
     """Raise SystemExit with a clear message if the current tier is too low.
 
     Args:
         required: Minimum tier needed (1, 2, or 3).
         feature: Human-readable description of the feature being gated.
+        needs_llm: local patch #52: False for auto-apply, which runs only through the Claude Code
+            CLI + Chrome and never calls the HTTP LLM (GEMINI/OPENAI/LLM_URL).
     """
     current = get_tier()
     if current >= required:
         return
+    if not needs_llm and required >= 3:
+        try:
+            get_chrome_path()
+            has_chrome = True
+        except FileNotFoundError:
+            has_chrome = False
+        if shutil.which("claude") and has_chrome:
+            return
 
     from rich.console import Console
     _console = Console(stderr=True)
 
     missing: list[str] = []
-    if required >= 2 and not any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")):
+    if required >= 2 and needs_llm and not any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")):
         missing.append("LLM API key — run [bold]applypilot init[/bold] or set GEMINI_API_KEY")
     if required >= 3:
         if not shutil.which("claude"):

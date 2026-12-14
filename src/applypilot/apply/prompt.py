@@ -538,7 +538,8 @@ whenever a page seems stuck -- before CAPTCHA DETECT."""
 
 def build_prompt(job: dict, tailored_resume: str,
                  cover_letter: str | None = None,
-                 dry_run: bool = False, interactive: bool = False) -> str:
+                 dry_run: bool = False, interactive: bool = False,
+                 upload_dir: Path | None = None) -> str:
     """Build the full instruction prompt for the apply agent.
 
     Loads the user profile and search config internally. All personal data
@@ -550,6 +551,10 @@ def build_prompt(job: dict, tailored_resume: str,
         tailored_resume: Plain-text content of the tailored resume.
         cover_letter: Optional plain-text cover letter content.
         dry_run: If True, tell the agent not to click Submit.
+        upload_dir: Where to stage the resume / cover letter PDFs. local patch #52: the launcher
+            passes a folder inside the worker directory, because the Playwright MCP only uploads
+            files under the agent's working directory; staging outside it made the agent copy the
+            PDF itself (a failed upload + a Bash step) on every job.
 
     Returns:
         Complete prompt string for the AI agent.
@@ -570,7 +575,7 @@ def build_prompt(job: dict, tailored_resume: str,
     # Copy to a clean filename for upload (recruiters see the filename)
     full_name = personal["full_name"]
     name_slug = full_name.replace(" ", "_")
-    dest_dir = config.APPLY_WORKER_DIR / "current"
+    dest_dir = upload_dir or (config.APPLY_WORKER_DIR / "current")
     dest_dir.mkdir(parents=True, exist_ok=True)
     upload_pdf = dest_dir / f"{name_slug}_Resume.pdf"
     shutil.copy(str(src_pdf), str(upload_pdf))
@@ -654,7 +659,7 @@ def build_prompt(job: dict, tailored_resume: str,
 == JOB ==
 URL: {job.get('application_url') or job['url']}
 Title: {job['title']}
-Company: {job.get('site', 'Unknown')}
+Found on: {job.get('site', 'Unknown')} (the job board or source, not the employer -- read the employer's name from the posting; a different company name there is expected, not a mismatch)
 Fit Score: {job.get('fit_score', 'N/A')}/10
 
 == FILES ==
