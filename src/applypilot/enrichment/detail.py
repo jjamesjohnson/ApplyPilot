@@ -728,6 +728,12 @@ def scrape_site_batch(
 
                 if status in ("ok", "partial"):
                     stats[status] += 1
+                    # local patch #56: a relative apply link ("/redirect?id=..." on Talent.com) is
+                    # relative to the posting page; stored as-is, the apply agent opened it with no
+                    # host and ended on an aggregator sign-up page instead of the employer's form.
+                    app = result.get("application_url")
+                    if app and not app.startswith(("http://", "https://")) and url.startswith(("http://", "https://")):
+                        result["application_url"] = urljoin(url, app)
                     conn.execute(
                         "UPDATE jobs SET full_description = ?, application_url = COALESCE(?, application_url), "
                         "detail_scraped_at = ?, detail_error = NULL WHERE url = ?",

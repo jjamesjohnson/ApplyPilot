@@ -536,6 +536,24 @@ Run CF DETECT after browser_navigate, after clicking Apply / Quick Apply / Sign 
 whenever a page seems stuck -- before CAPTCHA DETECT."""
 
 
+def apply_url(job: dict) -> str:
+    """Local patch #56: the URL the agent opens -- application_url made absolute against the posting URL."""
+    from urllib.parse import urljoin
+    app = (job.get("application_url") or "").strip()
+    page = job.get("url") or ""
+    if not app:
+        return page
+    if app.startswith(("http://", "https://")) or not page.startswith(("http://", "https://")):
+        return app
+    return urljoin(page, app)
+
+
+def upload_name_slug(full_name: str) -> str:
+    """Local patch #56: file-name stem recruiters see, e.g. "j. james johnson" -> "J_James_Johnson"."""
+    parts = [p.strip(".") for p in full_name.split()]
+    return "_".join(p[:1].upper() + p[1:] for p in parts if p) or "Resume"
+
+
 def build_prompt(job: dict, tailored_resume: str,
                  cover_letter: str | None = None,
                  dry_run: bool = False, interactive: bool = False,
@@ -574,7 +592,7 @@ def build_prompt(job: dict, tailored_resume: str,
 
     # Copy to a clean filename for upload (recruiters see the filename)
     full_name = personal["full_name"]
-    name_slug = full_name.replace(" ", "_")
+    name_slug = upload_name_slug(full_name)  # local patch #56 (was full_name.replace(" ", "_"))
     dest_dir = upload_dir or (config.APPLY_WORKER_DIR / "current")
     dest_dir.mkdir(parents=True, exist_ok=True)
     upload_pdf = dest_dir / f"{name_slug}_Resume.pdf"
@@ -657,7 +675,7 @@ def build_prompt(job: dict, tailored_resume: str,
     prompt = f"""You are an autonomous job application agent. Your ONE mission: get this candidate an interview. You have all the information and tools. Think strategically. Act decisively. {mission_end}
 
 == JOB ==
-URL: {job.get('application_url') or job['url']}
+URL: {apply_url(job)}
 Title: {job['title']}
 Found on: {job.get('site', 'Unknown')} (the job board or source, not the employer -- read the employer's name from the posting; a different company name there is expected, not a mismatch)
 Fit Score: {job.get('fit_score', 'N/A')}/10
@@ -749,6 +767,8 @@ RESULT:FAILED:reason -- any other failure (brief reason)
 - "Upload your resume" pre-fill page (Workday, Lever, etc.): This is NOT the application form yet. Click "Select file" or the upload area, then browser_file_upload with the resume PDF path. Wait for parsing to finish. Then click Next/Continue to reach the actual form.
 - File upload not working? Try: (1) browser_click the upload button/area, (2) browser_file_upload with the path. If still failing, look for a hidden file input or a "Select file" link and click that first.
 - Dropdown won't fill? browser_click to open it, then browser_click the option.
+- Workday multi-select list ("How did you hear about us", "Source"): type a few letters of the option into the search box, browser_click the matching option ONCE, then check the chip shows it. Do NOT press Escape or Enter and do NOT click outside the field to close the list -- in Workday each of those clears or changes the selection. Move on by clicking the next field's input directly. If no option matches the profile's wording, pick the closest one (e.g. "Job Board", "Other Job Board", "Online") and move on; don't spend more than a few tries on it.
+- Element arguments: browser tools identify elements with the parameter name their schema shows (currently `target`, holding the ref from browser_snapshot) -- check the schema rather than assuming `ref`.
 - Checkbox won't check via fill_form? Use browser_click on it instead. Snapshot to verify.
 - Phone field with country prefix: just type digits {phone_digits}
 - Date fields: {datetime.now().strftime('%m/%d/%Y')}
