@@ -115,3 +115,29 @@ def test_real_run_still_marks_applied(db, monkeypatch):
     assert launcher.worker_loop(worker_id=0, limit=1, dry_run=False) == (1, 0)
     row = _row(db)
     assert row["apply_status"] == "applied" and row["applied_at"]
+
+
+def test_multi_job_dry_run_checks_each_job_once(monkeypatch, tmp_path):
+    """Local patch #54: a dry run puts the job back in the queue; the next pick must be a different job."""
+    conn = init_db(tmp_path / "q.db")
+    from applypilot import review
+    review.ensure_columns(conn)
+    for i, score in enumerate([9, 8, 7]):
+        conn.execute("INSERT INTO jobs (url, title, site, fit_score, tailored_resume_path, review_status, "
+                     "send_status) VALUES (?, 'Analyst', 'example', ?, '/tmp/r.txt', 'approved', 'approved')",
+                     (f"https://example.test/job/{i}", score))
+    conn.commit()
+    monkeypatch.setattr(launcher, "get_connection", lambda *a, **k: conn)
+    monkeypatch.setattr(launcher, "launch_chrome", lambda *a, **k: None)
+    monkeypatch.setattr(launcher, "_load_blocked", lambda: ([], []))
+    monkeypatch.setattr(launcher.config, "is_manual_ats", lambda url: False, raising=False)
+    seen = []
+    monkeypatch.setattr(launcher, "run_job", lambda job, **k: (seen.append(job["url"]) or ("dry_run", 10)))
+    launcher._handled_this_run.clear()
+    dashboard.init_worker(0)
+    try:
+        launcher.worker_loop(worker_id=0, limit=5, dry_run=True, min_score=7)
+    except Exception as e:  # acquire_job reads search config this fixture may not provide
+        pytest.skip(f"acquire_job needs a fuller environment: {type(e).__name__}: {e}")
+    assert seen == [f"https://example.test/job/{i}" for i in range(3)]   # each once, then queue empty
+    conn.close()

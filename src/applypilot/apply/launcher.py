@@ -115,13 +115,16 @@ def _make_mcp_config(cdp_port: int) -> dict:
 # ---------------------------------------------------------------------------
 
 def acquire_job(target_url: str | None = None, min_score: int = 7,
-                worker_id: int = 0) -> dict | None:
+                worker_id: int = 0, exclude: set[str] | frozenset[str] = frozenset()) -> dict | None:
     """Atomically acquire the next job to apply to.
 
     Args:
         target_url: Apply to a specific URL instead of picking from queue.
         min_score: Minimum fit_score threshold.
         worker_id: Worker claiming this job (for tracking).
+        exclude: local patch #54: URLs this run already handled. A dry run puts each job back in
+            the queue, and the queue order is fixed (fit_score DESC, url), so without this a
+            multi-job dry run checked the same top job every time.
 
     Returns:
         Job dict or None if the queue is empty.
@@ -172,6 +175,9 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
             if blocked_patterns:
                 url_clauses = " ".join(f"AND url NOT LIKE ?" for _ in blocked_patterns)
                 params.extend(blocked_patterns)
+            if exclude:
+                url_clauses += f" AND url NOT IN ({','.join('?' * len(exclude))})"
+                params.extend(sorted(exclude))
             row = conn.execute(f"""
                 SELECT url, title, site, application_url, tailored_resume_path,
                        fit_score, location, full_description, cover_letter_path,
@@ -257,6 +263,10 @@ def _record_account_error(url: str, reason: str) -> None:
     from applypilot.review import log_event
     log_event(get_connection(), url, "account_error", stage="apply", reason=reason, source="apply")
 
+
+# local patch #54: URLs this apply run has already picked up (shared by all workers; reset in main()).
+_handled_this_run: set[str] = set()
+_handled_lock = threading.Lock()
 
 STALE_LOCK_MINUTES_DEFAULT = 120
 
@@ -794,8 +804,10 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
         update_state(worker_id, status="idle", job_title="", company="",
                      last_action="waiting for job", actions=0)
 
+        with _handled_lock:
+            handled = frozenset(_handled_this_run)
         job = acquire_job(target_url=target_url, min_score=min_score,
-                          worker_id=worker_id)
+                          worker_id=worker_id, exclude=handled)
         if not job:
             if not continuous:
                 add_event(f"[W{worker_id}] Queue empty")
@@ -812,6 +824,8 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
             continue
 
         empty_polls = 0
+        with _handled_lock:  # local patch #54
+            _handled_this_run.add(job["url"])
 
         chrome_proc = None
         try:
@@ -910,6 +924,9 @@ def main(limit: int = 1, target_url: str | None = None,
 
     config.ensure_dirs()
     console = Console()
+
+    with _handled_lock:  # local patch #54
+        _handled_this_run.clear()
 
     # local patch #53: jobs a hard-stopped run left 'in_progress' go back to the queue.
     released = release_stale_locks()
