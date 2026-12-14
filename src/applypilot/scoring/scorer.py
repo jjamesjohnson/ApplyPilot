@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from applypilot.config import RESUME_PATH, load_profile
 from applypilot.database import get_connection, get_jobs_by_stage
-from applypilot.llm import get_client
+from applypilot.llm import LLMUnavailable, get_client
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +87,8 @@ def _parse_score_response(response: str) -> dict:
     reasoning = response
 
     for line in response.split("\n"):
-        line = line.strip()
+        # local patch #55: the Claude CLI tends to answer in markdown ("**SCORE:** 7")
+        line = line.strip().lstrip("#*-> ").replace("**", "").strip()
         if line.startswith("SCORE:"):
             try:
                 score = int(re.search(r"\d+", line).group())
@@ -125,9 +126,11 @@ def score_job(resume_text: str, job: dict) -> dict:
     ]
 
     try:
-        client = get_client()
+        client = get_client("score")  # local patch #55: HTTP provider, Claude Code CLI fallback
         response = client.chat(messages, max_tokens=512, temperature=0.2)
         return _parse_score_response(response)
+    except LLMUnavailable:
+        raise  # no LLM can answer: stop the run, leave the job unscored for next time
     except Exception as e:
         log.error("LLM error scoring job '%s': %s", job.get("title", "?"), e)
         return {"score": 0, "keywords": "", "reasoning": f"LLM error: {e}"}
@@ -239,7 +242,13 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
             n_clear += 1
             log.info("[%d/%d] clearance required  %s", completed, len(jobs), job.get("title", "?")[:60])
             continue
-        result = score_job(resume_text, job)
+        try:
+            result = score_job(resume_text, job)
+        except LLMUnavailable as e:
+            # local patch #55: not logged in / usage limit -- stop without saving score=0 for
+            # this and every remaining job; they stay pending_score for the next run.
+            log.error("Stopping scoring at %d/%d: %s", completed, len(jobs), e)
+            break
         result["url"] = job["url"]
         completed += 1
 

@@ -197,6 +197,14 @@ TIER_COMMANDS: dict[int, list[str]] = {
 }
 
 
+def _has_llm() -> bool:
+    """An HTTP provider key, or (local patch #55) the Claude Code CLI the HTTP stages fall back to."""
+    if any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")):
+        return True
+    fallback = os.environ.get("LLM_CLI_FALLBACK", "").strip().lower() not in ("0", "false", "no", "off")
+    return fallback and shutil.which(os.environ.get("CLAUDE_CLI_BIN", "claude")) is not None
+
+
 def get_tier() -> int:
     """Detect the current tier based on available dependencies.
 
@@ -206,8 +214,7 @@ def get_tier() -> int:
     """
     load_env()
 
-    has_llm = any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL"))
-    if not has_llm:
+    if not _has_llm():
         return 1
 
     has_claude = shutil.which("claude") is not None
@@ -248,8 +255,8 @@ def check_tier(required: int, feature: str, needs_llm: bool = True) -> None:
     _console = Console(stderr=True)
 
     missing: list[str] = []
-    if required >= 2 and needs_llm and not any(os.environ.get(k) for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")):
-        missing.append("LLM API key — run [bold]applypilot init[/bold] or set GEMINI_API_KEY")
+    if required >= 2 and needs_llm and not _has_llm():
+        missing.append("LLM — log in to the Claude Code CLI, or set GEMINI_API_KEY (run [bold]applypilot init[/bold])")
     if required >= 3:
         if not shutil.which("claude"):
             missing.append("Claude Code CLI — install from [bold]https://claude.ai/code[/bold]")

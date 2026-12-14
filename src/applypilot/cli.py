@@ -429,9 +429,13 @@ def doctor() -> None:
         results.append(("LLM API key", ok_mark, f"OpenAI ({model})"))
     elif has_local:
         results.append(("LLM API key", ok_mark, f"Local: {os.environ.get('LLM_URL')}"))
+    elif shutil.which(os.environ.get("CLAUDE_CLI_BIN", "claude")) and \
+            os.environ.get("LLM_CLI_FALLBACK", "").strip().lower() not in ("0", "false", "no", "off"):
+        # local patch #55: scoring/enrichment fall back to the Claude Code CLI
+        results.append(("LLM API key", ok_mark, "none -- scoring uses the Claude Code CLI"))
     else:
         results.append(("LLM API key", fail_mark,
-                        "Set GEMINI_API_KEY in ~/.applypilot/.env (run 'applypilot init')"))
+                        "Set GEMINI_API_KEY in ~/.applypilot/.env, or install the Claude Code CLI"))
 
     # --- Tier 3 checks ---
     # Claude Code CLI

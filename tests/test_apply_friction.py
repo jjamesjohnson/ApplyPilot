@@ -37,7 +37,12 @@ def test_apply_runs_without_http_llm_key(no_llm_key):
     config.check_tier(3, "auto-apply", needs_llm=False)  # no SystemExit
 
 
-def test_scoring_still_needs_http_llm_key(no_llm_key):
+def test_scoring_runs_on_claude_cli_without_http_key(no_llm_key):
+    config.check_tier(2, "AI scoring/tailoring")  # patch #55: CLI fallback counts as an LLM
+
+
+def test_scoring_needs_some_llm(no_llm_key, monkeypatch):
+    monkeypatch.setattr(config.shutil, "which", lambda name: None)
     with pytest.raises(SystemExit):
         config.check_tier(2, "AI scoring/tailoring")
 

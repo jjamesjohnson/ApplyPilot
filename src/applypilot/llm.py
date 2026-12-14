@@ -13,6 +13,10 @@ run through the Claude Code CLI (`claude -p`) by default, so they use the
 Claude subscription and a stronger model. Everything else (scoring,
 enrichment, smart extract) stays on the HTTP provider above. See
 ClaudeCLIClient and get_client(stage) at the bottom of this file.
+
+Local patch #55: the HTTP stages fall back to the Claude Code CLI when no HTTP
+provider is configured or it fails (bad key, no credit, rate limit, unreachable).
+See FallbackClient.
 """
 
 import json
@@ -493,19 +497,131 @@ def cli_stages() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# HTTP -> Claude Code CLI fallback (local patch #55)
+# ---------------------------------------------------------------------------
+
+_HTTP_KEYS = ("GEMINI_API_KEY", "OPENAI_API_KEY", "LLM_URL")
+_ACCOUNT_STATUS = {401, 402, 403, 429}
+_KEY_TEXT_RE = re.compile(r"api[ _-]?key|credit|quota|billing|permission|unauthori[sz]ed", re.I)
+
+# Set once the HTTP provider has failed with an account-level error (or is not configured),
+# so every later call in this process goes straight to the CLI instead of failing first.
+_http_dead: str = ""
+
+
+def http_provider_configured() -> bool:
+    return any(os.environ.get(k) for k in _HTTP_KEYS)
+
+
+def cli_fallback_enabled() -> bool:
+    """LLM_CLI_FALLBACK (default on): HTTP stages fall back to the Claude Code CLI."""
+    return _env_flag("LLM_CLI_FALLBACK", True)
+
+
+def cli_available() -> bool:
+    return shutil.which(os.environ.get("CLAUDE_CLI_BIN", "claude")) is not None
+
+
+def llm_available() -> bool:
+    """True when some LLM can serve the HTTP stages: a provider key, or the CLI fallback."""
+    return http_provider_configured() or (cli_fallback_enabled() and cli_available())
+
+
+def _account_level(exc: Exception) -> bool:
+    """True when the HTTP provider as a whole is unusable (no key, bad key, no credit, rate
+    limit after retries, unreachable), not just this one request."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        resp = exc.response
+        return resp.status_code in _ACCOUNT_STATUS or (
+            resp.status_code == 400 and bool(_KEY_TEXT_RE.search(resp.text[:500])))
+    if isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        return any(t in msg for t in ("No LLM provider configured", "Both Gemini endpoints failed",
+                                      "failed after all retries"))
+    return False
+
+
+class FallbackClient:
+    """HTTP provider first; on failure, the same request through the Claude Code CLI.
+
+    An account-level failure (no provider, rejected key, no credit, rate limit, unreachable)
+    switches the whole process to the CLI. Any other HTTP failure falls back for that request
+    only. CLI errors (not logged in, usage limit) propagate as LLMUnavailable.
+    The CLI model is CLAUDE_MODEL_<STAGE>, default sonnet.
+    """
+
+    def __init__(self, stage: str = "") -> None:
+        self.stage = stage
+        self._cli: ClaudeCLIClient | None = None
+
+    def _cli_client(self) -> ClaudeCLIClient:
+        model = (os.environ.get(f"CLAUDE_MODEL_{self.stage.upper()}", "").strip() if self.stage else "") \
+            or "sonnet"
+        if self._cli is None or self._cli.model != model:
+            self._cli = ClaudeCLIClient(model, self.stage or "api-fallback")
+        return self._cli
+
+    @property
+    def label(self) -> str:
+        if _http_dead and cli_fallback_enabled():
+            return self._cli_client().label
+        try:
+            return _http_client().label
+        except RuntimeError:
+            return self._cli_client().label
+
+    def chat(self, messages: list[dict], temperature: float = 0.0, max_tokens: int = 4096,
+             json_schema: dict | None = None) -> str:
+        global _http_dead
+        if not (_http_dead and cli_fallback_enabled()):
+            try:
+                return _http_client().chat(messages, temperature=temperature, max_tokens=max_tokens)
+            except Exception as exc:
+                if not cli_fallback_enabled():
+                    raise
+                if _account_level(exc):
+                    _http_dead = str(exc)[:200] or type(exc).__name__
+                    log.warning("HTTP LLM unusable (%s); using the Claude Code CLI (%s) for the rest "
+                                "of this run.", _http_dead, self._cli_client().model)
+                else:
+                    log.warning("HTTP LLM request failed (%s); retrying it on the Claude Code CLI.",
+                                str(exc)[:200])
+        return self._cli_client().chat(messages, temperature=temperature, max_tokens=max_tokens,
+                                       json_schema=json_schema)
+
+    def ask(self, prompt: str, **kwargs) -> str:
+        return self.chat([{"role": "user", "content": prompt}], **kwargs)
+
+    def close(self) -> None:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Singleton
 # ---------------------------------------------------------------------------
 
 _instance: LLMClient | None = None
 _stage_clients: dict[str, ClaudeCLIClient] = {}
+_fallback_clients: dict[str, FallbackClient] = {}
 
 
-def get_client(stage: str | None = None) -> LLMClient | ClaudeCLIClient:
-    """Return the client for a stage ('tailor', 'judge', 'cover'), or the shared HTTP client.
-
-    Stages routed to 'api' (and calls with no stage) share the HTTP singleton.
-    """
+def _http_client() -> LLMClient:
     global _instance
+    if _instance is None:
+        base_url, model, api_key = _detect_provider()
+        log.info("LLM provider: %s  model: %s", base_url, model)
+        _instance = LLMClient(base_url, model, api_key)
+    return _instance
+
+
+def get_client(stage: str | None = None) -> LLMClient | ClaudeCLIClient | FallbackClient:
+    """Return the client for a stage ('tailor', 'judge', 'cover', 'score', ...).
+
+    Stages routed to 'api' (and calls with no stage) use the shared HTTP singleton, wrapped
+    so they fall back to the Claude Code CLI (local patch #55; LLM_CLI_FALLBACK=0 turns it off).
+    """
     if stage:
         backend, model = stage_backend(stage)
         if backend == "claude-cli":
@@ -514,8 +630,10 @@ def get_client(stage: str | None = None) -> LLMClient | ClaudeCLIClient:
                 log.info("LLM backend for %s: claude-cli  model: %s", stage, model)
                 client = _stage_clients[stage] = ClaudeCLIClient(model, stage)
             return client
-    if _instance is None:
-        base_url, model, api_key = _detect_provider()
-        log.info("LLM provider: %s  model: %s", base_url, model)
-        _instance = LLMClient(base_url, model, api_key)
-    return _instance
+    if not cli_fallback_enabled():
+        return _http_client()
+    key = stage or ""
+    client = _fallback_clients.get(key)
+    if client is None:
+        client = _fallback_clients[key] = FallbackClient(key)
+    return client

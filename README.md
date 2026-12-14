@@ -148,6 +148,8 @@ Claude Code launches a Chrome instance, navigates to each application page, dete
 
 The Playwright MCP server is configured automatically at runtime per worker. No manual MCP setup needed.
 
+**HTTP LLM fallback (local patch #55):** scoring, enrichment and smart extract use the HTTP provider (`GEMINI_API_KEY` / `OPENAI_API_KEY` / `LLM_URL`) when one is set, and fall back to the Claude Code CLI when none is set or it fails. A missing, rejected or out-of-credit key, a rate limit, or an unreachable endpoint moves the rest of the run to the CLI. The CLI model is `CLAUDE_MODEL_SCORE` (default `sonnet`); `LLM_BACKEND_SCORE=claude-cli` skips the HTTP provider entirely; `LLM_CLI_FALLBACK=0` turns the fallback off.
+
 **Claude auth (local patch #51):** each apply session runs on `ANTHROPIC_API_KEY` when it is set. If the key is out of credit or rejected, the launcher reruns that job on the Claude Code login (claude.ai subscription, or the profile in `CLAUDE_CLI_CONFIG_DIR`), and the rest of the run stays on the login. If the login also fails, the run stops and the job goes back in the queue without using an attempt. Set `APPLYPILOT_CLAUDE_AUTH=login` to always use the login, or `api_key` to never fall back.
 
 ```bash
