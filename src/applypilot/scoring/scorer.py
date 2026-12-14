@@ -68,6 +68,14 @@ def _preferences_block() -> str:
         out.append(f"HARD GAPS -- if the posting lists any of these as REQUIRED/must-have (not 'preferred' "
                    f"or 'nice to have') and the resume does not show it, SCORE must be {cap_hg} or lower:")
         out += [f"  - {t}" for t in gaps]
+        # local patch #57: the cap fired on requirements the posting softens elsewhere
+        out.append("Before applying a HARD GAP cap, find the posting's exact requirement line and quote it "
+                   "in REASONING. Do NOT apply the cap when that line or any other line for the same "
+                   "requirement offers an alternative: 'or equivalent experience', 'or a related field' "
+                   "covered by the resume's experience, 'or comparable platform' (e.g. 'Boomi or a comparable "
+                   "iPaaS such as MuleSoft'), or similar. Do NOT apply it to items listed under 'preferred', "
+                   "'nice to have', 'bonus', 'what we look for', 'ideal candidate' or similar soft headings. "
+                   "If you cannot quote a hard requirement line, treat it as an ordinary gap, not a cap.")
     out.append("Judge by what the person would actually do all day, not by title keywords. "
                "In REASONING, name any preference rule you applied.")
     return "\n".join(out)
